@@ -5,8 +5,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 import os
+import queue
 import random
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -52,8 +54,8 @@ PERFILES_VALIDOS = {"PROTECCION_TOTAL", "SECADO_SOLAR"}
 MODOS_FUENTE_VALIDOS = {"SIMULADOR", "ESP32_REAL"}
 PERIODOS_VALIDOS = {"hoy", "semana", "mes", "todo"}
 
-MOTOR_TICK_SEG = 0.05
-MOTOR_STEP = 2.5  # 100% / (2.0s / 0.05s) = 2.5% por tick -> deslizamiento suave en 2.0 s
+MOTOR_TICK_SEG = 0.04
+MOTOR_VELOCIDAD_PCT_SEG = 50.0  # 100% / 2.0s exactos con reloj monotónico (sin jitter Windows)
 SIM_TICK_SEG = 2.0
 REGISTRO_EVAL_TICK_SEG = 3.0
 ESP32_TIMEOUT_SEG = 2.0
@@ -151,6 +153,9 @@ class SimuladorToldo:
         self._registros_omitidos = 0
         self._escrituras_csv = 0
         self._escrituras_eventos = 0
+        self._last_motor_ts = time.monotonic()
+        self._ts_cache = {}
+        self._cola_eventos_csv = queue.SimpleQueue()
 
         with self.lock:
             self._evaluar_logica_locked()
@@ -175,6 +180,47 @@ class SimuladorToldo:
             except ValueError:
                 return None
 
+    def _parse_timestamp_cached(self, ts_str):
+        if not ts_str:
+            return None
+        key = str(ts_str).strip()
+        cached = self._ts_cache.get(key)
+        if cached is not None:
+            return cached
+        dt = self._parse_timestamp(key)
+        if dt is not None:
+            if len(self._ts_cache) > 6000:
+                self._ts_cache.clear()
+            self._ts_cache[key] = dt
+        return dt
+
+    def _flush_eventos_csv(self):
+        while True:
+            try:
+                evento, compactar_eventos, eventos_snap = self._cola_eventos_csv.get_nowait()
+            except queue.Empty:
+                break
+            with self.events_csv_lock:
+                try:
+                    if compactar_eventos and eventos_snap is not None:
+                        with open(self.events_csv_path, "w", encoding="utf-8", newline="") as f:
+                            writer = csv.writer(f)
+                            writer.writerow(EVENTS_CSV_HEADERS)
+                            for ev in eventos_snap[-MAX_EVENTS_ROWS:]:
+                                writer.writerow([ev[col] for col in EVENTS_CSV_HEADERS])
+                    else:
+                        necesita_header = (
+                            not os.path.isfile(self.events_csv_path)
+                            or os.path.getsize(self.events_csv_path) == 0
+                        )
+                        with open(self.events_csv_path, "a", encoding="utf-8", newline="") as f:
+                            writer = csv.writer(f)
+                            if necesita_header:
+                                writer.writerow(EVENTS_CSV_HEADERS)
+                            writer.writerow([evento[col] for col in EVENTS_CSV_HEADERS])
+                except OSError:
+                    pass
+
     def _registrar_evento_locked(self, tipo, titulo, detalle=None):
         texto_detalle = detalle if detalle is not None else titulo
         evento = {
@@ -190,26 +236,8 @@ class SimuladorToldo:
         self._escrituras_eventos += 1
         compactar_eventos = self._escrituras_eventos % 40 == 0
         eventos_snap = list(self.eventos) if compactar_eventos else None
-        with self.events_csv_lock:
-            try:
-                if compactar_eventos and eventos_snap is not None:
-                    with open(self.events_csv_path, "w", encoding="utf-8", newline="") as f:
-                        writer = csv.writer(f)
-                        writer.writerow(EVENTS_CSV_HEADERS)
-                        for ev in eventos_snap[-MAX_EVENTS_ROWS:]:
-                            writer.writerow([ev[col] for col in EVENTS_CSV_HEADERS])
-                else:
-                    necesita_header = (
-                        not os.path.isfile(self.events_csv_path)
-                        or os.path.getsize(self.events_csv_path) == 0
-                    )
-                    with open(self.events_csv_path, "a", encoding="utf-8", newline="") as f:
-                        writer = csv.writer(f)
-                        if necesita_header:
-                            writer.writerow(EVENTS_CSV_HEADERS)
-                        writer.writerow([evento[col] for col in EVENTS_CSV_HEADERS])
-            except OSError:
-                pass
+        # Encolar escritura a disco fuera de self.lock para nunca frenar /api/estado ni el motor
+        self._cola_eventos_csv.put((evento, compactar_eventos, eventos_snap))
 
     def _aplicar_objetivo_toldo_locked(self, nuevo_objetivo):
         anterior = self.estado["objetivo_toldo"]
@@ -229,6 +257,7 @@ class SimuladorToldo:
             if self.estado["progreso_toldo"] < 100:
                 self.estado["motor_moviendo"] = True
                 self.estado["direccion_motor"] = "EXTENDIENDO"
+                self._last_motor_ts = time.monotonic()
             else:
                 self.estado["motor_moviendo"] = False
                 self.estado["direccion_motor"] = "DETENIDO"
@@ -242,6 +271,7 @@ class SimuladorToldo:
             if self.estado["progreso_toldo"] > 0:
                 self.estado["motor_moviendo"] = True
                 self.estado["direccion_motor"] = "RETRAYENDO"
+                self._last_motor_ts = time.monotonic()
             else:
                 self.estado["motor_moviendo"] = False
                 self.estado["direccion_motor"] = "DETENIDO"
@@ -321,21 +351,27 @@ class SimuladorToldo:
 
     def _tick_motor_locked(self):
         e = self.estado
+        ahora = time.monotonic()
         if not e["motor_moviendo"]:
+            self._last_motor_ts = ahora
             return
 
+        dt = max(0.001, min(0.25, ahora - self._last_motor_ts))
+        self._last_motor_ts = ahora
+        delta = dt * MOTOR_VELOCIDAD_PCT_SEG
+
         if e["objetivo_toldo"] == "EXTENDIDO":
-            e["progreso_toldo"] = round(min(100.0, float(e["progreso_toldo"]) + MOTOR_STEP), 1)
+            e["progreso_toldo"] = round(min(100.0, float(e["progreso_toldo"]) + delta), 1)
             if e["progreso_toldo"] >= 100.0:
-                e["progreso_toldo"] = 100
+                e["progreso_toldo"] = 100.0
                 e["motor_moviendo"] = False
                 e["direccion_motor"] = "DETENIDO"
             else:
                 e["direccion_motor"] = "EXTENDIENDO"
         else:
-            e["progreso_toldo"] = round(max(0.0, float(e["progreso_toldo"]) - MOTOR_STEP), 1)
+            e["progreso_toldo"] = round(max(0.0, float(e["progreso_toldo"]) - delta), 1)
             if e["progreso_toldo"] <= 0.0:
-                e["progreso_toldo"] = 0
+                e["progreso_toldo"] = 0.0
                 e["motor_moviendo"] = False
                 e["direccion_motor"] = "DETENIDO"
             else:
@@ -360,7 +396,8 @@ class SimuladorToldo:
                 "toldo": e["toldo"],
                 "motor_moviendo": e["motor_moviendo"],
                 "direccion_motor": e["direccion_motor"],
-                "progreso_toldo": int(round(e["progreso_toldo"])),
+                "progreso_toldo": round(float(e["progreso_toldo"]), 1),
+                "velocidad_motor": MOTOR_VELOCIDAD_PCT_SEG if e["motor_moviendo"] else 0.0,
                 "led_color": e["led_color"],
             },
             "config": {
@@ -384,16 +421,24 @@ class SimuladorToldo:
         actuadores = raw.get("actuadores") if isinstance(raw.get("actuadores"), dict) else {}
         config = raw.get("config") if isinstance(raw.get("config"), dict) else {}
 
-        lluvia = _parse_bool(sensores.get("lluvia", raw.get("lluvia", False)))
-        luz = int(sensores.get("luz", raw.get("luz", 0)))
-        temperatura = round(float(sensores.get("temperatura", raw.get("temperatura", 0.0))), 1)
-        humedad = round(float(sensores.get("humedad", raw.get("humedad", 45.0))), 1)
-        lluvia_raw = int(sensores.get("lluvia_raw", 950 if lluvia else 3850))
-
         umbral_luz = int(config.get("umbral_luz", 2000))
         umbral_temp = float(config.get("umbral_temp", 30.0))
         umbral_lluvia = int(config.get("umbral_lluvia", 2500))
         umbral_humedad = round(float(config.get("umbral_humedad", 60.0)), 1)
+
+        # Compatibilidad dual: main.cpp (lluvia bool) y Toldo.ino (lluvia ADC entero 0..4095)
+        raw_lluvia_val = sensores.get("lluvia", raw.get("lluvia", False))
+        if isinstance(raw_lluvia_val, (int, float)) and not isinstance(raw_lluvia_val, bool) and raw_lluvia_val > 1:
+            lluvia_raw = int(raw_lluvia_val)
+            lluvia = lluvia_raw < umbral_lluvia
+        else:
+            lluvia = _parse_bool(raw_lluvia_val)
+            lluvia_raw = int(sensores.get("lluvia_raw", 950 if lluvia else 3950))
+
+        luz = int(sensores.get("luz", raw.get("luz", 0)))
+        temperatura = round(float(sensores.get("temperatura", raw.get("temperatura", 0.0))), 1)
+        humedad = round(float(sensores.get("humedad", raw.get("humedad", 45.0))), 1)
+
         perfil_auto = config.get("perfil_auto", raw.get("perfil_auto", "PROTECCION_TOTAL"))
         if perfil_auto not in PERFILES_VALIDOS:
             perfil_auto = "PROTECCION_TOTAL"
@@ -414,17 +459,25 @@ class SimuladorToldo:
         }
         led_color = actuadores.get("led_color", led_por_nodo.get(nodo, "VERDE"))
 
-        toldo = actuadores.get("toldo", raw.get("toldo", "EN_REPOSO"))
-        if toldo not in {"EXTENDIDO", "EN_REPOSO"}:
-            toldo = "EXTENDIDO" if "EXTEND" in str(toldo).upper() else "EN_REPOSO"
+        toldo_raw = actuadores.get("toldo", actuadores.get("estado_toldo", raw.get("toldo", "EN_REPOSO")))
+        toldo_up = str(toldo_raw).strip().upper()
+        if toldo_up in {"EXTENDIDO", "ABIERTO"} or "EXTEND" in toldo_up:
+            toldo = "EXTENDIDO"
+        else:
+            toldo = "EN_REPOSO"
 
         motor_moviendo = _parse_bool(actuadores.get("motor_moviendo", False))
         direccion_motor = actuadores.get("direccion_motor", "DETENIDO")
-        progreso_toldo = int(
+        progreso_toldo = float(
             actuadores.get("progreso_toldo", 100 if toldo == "EXTENDIDO" else 0)
         )
-        modo_automatico = _parse_bool(raw.get("modo_automatico", True), default=True)
-        motivo = raw.get("motivo") or f"Estado sincronizado desde ESP32 ({nodo})"
+        if "modo_automatico" in raw:
+            modo_automatico = _parse_bool(raw.get("modo_automatico", True), default=True)
+        elif "modo" in actuadores:
+            modo_automatico = str(actuadores.get("modo", "AUTO")).strip().upper() == "AUTO"
+        else:
+            modo_automatico = True
+        motivo = raw.get("motivo") or actuadores.get("motivo") or f"Estado sincronizado desde ESP32 ({nodo})"
 
         return {
             "modo_automatico": modo_automatico,
@@ -467,6 +520,7 @@ class SimuladorToldo:
             esp32_url = self.fuente["esp32_url"]
             auto_variacion = self.estado["auto_variacion"]
             if modo == "SIMULADOR":
+                self._tick_motor_locked()
                 return self._construir_estado_locked()
 
         try:
@@ -601,6 +655,7 @@ class SimuladorToldo:
 
         if hubo_cambios:
             self.registrar_muestra(motivo_forzado="Ajuste de reglas automáticas")
+        self._flush_eventos_csv()
         return True, resp
 
     def _set_lluvia_locked(self, nueva_lluvia, raw_explicito=None):
@@ -638,20 +693,34 @@ class SimuladorToldo:
             if accion == "AUTO":
                 if not self.estado["modo_automatico"]:
                     self.estado["modo_automatico"] = True
-                    self._registrar_evento_locked("CONTROL", "Cambio a modo automático")
+                    self._registrar_evento_locked(
+                        "CONTROL",
+                        "Cambio a modo automático",
+                        "El toldo vuelve a decidir automáticamente según el clima.",
+                    )
                 self._evaluar_logica_locked()
 
             elif accion == "EXTENDER":
                 if self.estado["modo_automatico"]:
                     self.estado["modo_automatico"] = False
-                    self._registrar_evento_locked("CONTROL", "Cambio a modo manual")
+                    self._registrar_evento_locked(
+                        "CONTROL",
+                        "Cambio a modo manual",
+                        "El usuario tomó el control directo del toldo.",
+                    )
+                self.estado["motivo"] = "Extensión manual solicitada por el usuario"
                 self._aplicar_objetivo_toldo_locked("EXTENDIDO")
                 self._evaluar_logica_locked()
 
             elif accion == "RETRAER":
                 if self.estado["modo_automatico"]:
                     self.estado["modo_automatico"] = False
-                    self._registrar_evento_locked("CONTROL", "Cambio a modo manual")
+                    self._registrar_evento_locked(
+                        "CONTROL",
+                        "Cambio a modo manual",
+                        "El usuario tomó el control directo del toldo.",
+                    )
+                self.estado["motivo"] = "Recogida manual solicitada por el usuario"
                 self._aplicar_objetivo_toldo_locked("EN_REPOSO")
                 self._evaluar_logica_locked()
 
@@ -707,6 +776,7 @@ class SimuladorToldo:
 
         # Evaluar inmediatamente si el comando produjo un cambio significativo para la bitácora
         self.registrar_muestra()
+        self._flush_eventos_csv()
         return True, resp
 
     def obtener_fuente(self):
@@ -752,6 +822,7 @@ class SimuladorToldo:
 
             modo_actual = self.fuente["modo"]
 
+        self._flush_eventos_csv()
         if modo_actual == "ESP32_REAL":
             self.obtener_estado()
 
@@ -1089,6 +1160,7 @@ class SimuladorToldo:
                         writer.writerow([muestra[col] for col in CSV_HEADERS])
             except OSError:
                 pass
+        self._flush_eventos_csv()
         return True
 
     def reiniciar_reportes(self):
@@ -1134,7 +1206,7 @@ class SimuladorToldo:
         def _en_periodo(registro):
             if fecha_inicio is None:
                 return True
-            dt = self._parse_timestamp(registro.get("timestamp"))
+            dt = self._parse_timestamp_cached(registro.get("timestamp"))
             if dt is None:
                 return False
             d = dt.date()
@@ -1280,9 +1352,9 @@ class SimuladorToldo:
             if nodo in distribucion_nodo:
                 distribucion_nodo[nodo] += 1
 
-            t_cur = self._parse_timestamp(m["timestamp"])
+            t_cur = self._parse_timestamp_cached(m["timestamp"])
             if idx < total - 1:
-                t_next = self._parse_timestamp(muestras[idx + 1]["timestamp"])
+                t_next = self._parse_timestamp_cached(muestras[idx + 1]["timestamp"])
                 if t_cur is not None and t_next is not None:
                     dt_seg = max(1.0, min(max_tramo, (t_next - t_cur).total_seconds()))
                 else:
@@ -1305,8 +1377,8 @@ class SimuladorToldo:
 
         duracion_min = 0.0
         if total >= 2:
-            t_ini = self._parse_timestamp(muestras[0]["timestamp"])
-            t_fin = self._parse_timestamp(muestras[-1]["timestamp"])
+            t_ini = self._parse_timestamp_cached(muestras[0]["timestamp"])
+            t_fin = self._parse_timestamp_cached(muestras[-1]["timestamp"])
             if t_ini is not None and t_fin is not None:
                 duracion_min = max(0.0, round((t_fin - t_ini).total_seconds() / 60.0, 2))
             else:
@@ -1381,6 +1453,7 @@ class SimuladorToldo:
     def _loop_registro(self):
         while not self._stop_event.wait(REGISTRO_EVAL_TICK_SEG):
             self.registrar_muestra()
+            self._flush_eventos_csv()
 
     def iniciar_hilos(self):
         if self._threads:
