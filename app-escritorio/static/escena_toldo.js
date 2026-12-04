@@ -126,6 +126,8 @@
       this.rafId = null;
       this.lastTime = 0;
       this.elapsed = 0;
+      this.windPhase = 0;
+      this.fabricWavePhase = 0;
 
       this.viewport = {
         width: SCENE_W,
@@ -418,7 +420,10 @@
       const targetW = Math.round(cssW * dpr);
       const targetH = Math.round(cssH * dpr);
 
-      if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      const sizeChanged =
+        Math.abs(this.canvas.width - targetW) > 2 ||
+        Math.abs(this.canvas.height - targetH) > 2;
+      if (sizeChanged) {
         this.canvas.width = targetW;
         this.canvas.height = targetH;
       }
@@ -433,6 +438,15 @@
       this.viewport.scale = scale;
       this.viewport.offsetX = offsetX;
       this.viewport.offsetY = offsetY;
+
+      // Redibujar de forma síncrona tras redimensionar para evitar parpadeo en blanco
+      if (sizeChanged && !this.paused) {
+        try {
+          this._render();
+        } catch (_err) {
+          // Ignorar si aún no finaliza el constructor
+        }
+      }
     }
 
     _initClouds() {
@@ -541,6 +555,10 @@
       this.state.luz = lerp(this.state.luz, this.target.luz, kEnv);
       this.state.temperatura = lerp(this.state.temperatura, this.target.temperatura, kEnv);
       this.state.rainIntensity = lerp(this.state.rainIntensity, targetRainInt, kEnv);
+
+      // Integración continua de fase del viento (evita saltos bruscos/sangoloteo al cambiar escenario)
+      this.windPhase += dt * (1.0 + this.state.rainIntensity * 0.55);
+      this.fabricWavePhase += dt * (2.0 + this.state.rainIntensity * 0.45);
 
       const hotOrBright =
         targetRainInt < 0.1 &&
@@ -1505,7 +1523,6 @@
       ctx.stroke();
 
       const breezeAmp = 0.04 + this.state.rainIntensity * 0.055;
-      const breezeSpeed = 1 + this.state.rainIntensity * 0.65;
 
       if (p < 0.5 && sunFactor > 0.25) {
         const clothShadowAlpha = 0.1 * sunFactor * (1 - p * 1.4);
@@ -1521,8 +1538,8 @@
 
       for (const g of this.garments) {
         const angle =
-          Math.sin(this.elapsed * g.freq * breezeSpeed + g.phase) * breezeAmp +
-          Math.sin(this.elapsed * 0.72 + g.phase) * 0.014;
+          Math.sin(this.windPhase * g.freq + g.phase) * breezeAmp +
+          Math.sin(this.windPhase * 0.65 + g.phase) * 0.014;
         this._drawGarment(ctx, g, angle);
       }
     }
@@ -1597,8 +1614,8 @@
       ctx.save();
       ctx.rotate(angle);
 
-      // Leve peso extra cuando está mojada (ondea un poco más pesado)
-      const wave = Math.sin(this.elapsed * 2.1 + g.phase) * (2.0 - g.wetness * 0.7);
+      // Leve peso extra cuando está mojada (ondeo suave con fase integrada)
+      const wave = Math.sin(this.fabricWavePhase + g.phase) * (2.0 - g.wetness * 0.7);
 
       if (g.type === "tshirt_terracotta" || g.type === "tshirt_cream") {
         const isRed = g.type === "tshirt_terracotta";
