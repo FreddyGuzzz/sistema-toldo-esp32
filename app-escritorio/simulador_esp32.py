@@ -116,6 +116,7 @@ class SimuladorToldo:
             "humedad": 45.0,
             "lluvia": False,
             "lluvia_raw": 3950,
+            "intensidad_lluvia": 0,  # 0=seco, 1=1 gota (3550), 2=llovizna (2400), 3=lluvia fuerte (950)
             "umbral_luz": 2000,
             "umbral_temp": 30.0,
             "umbral_lluvia": 2500,
@@ -342,12 +343,15 @@ class SimuladorToldo:
         e["humedad"] = round(
             max(20.0, min(95.0, e["humedad"] + random.uniform(-0.4, 0.4))), 1
         )
-        if e["lluvia"]:
-            limite_sup = max(200, e["umbral_lluvia"] - 150)
-            e["lluvia_raw"] = max(200, min(limite_sup, e["lluvia_raw"] + random.randint(-25, 25)))
+        nivel = e.get("intensidad_lluvia", 3 if e["lluvia"] else 0)
+        if nivel == 3:
+            e["lluvia_raw"] = max(400, min(1350, e["lluvia_raw"] + random.randint(-20, 20)))
+        elif nivel == 2:
+            e["lluvia_raw"] = max(2100, min(2460, e["lluvia_raw"] + random.randint(-15, 15)))
+        elif nivel == 1:
+            e["lluvia_raw"] = max(3480, min(3580, e["lluvia_raw"] + random.randint(-10, 10)))
         else:
-            limite_inf = min(4095, e["umbral_lluvia"] + 150)
-            e["lluvia_raw"] = max(limite_inf, min(4095, e["lluvia_raw"] + random.randint(-20, 20)))
+            e["lluvia_raw"] = max(3880, min(4080, e["lluvia_raw"] + random.randint(-15, 15)))
 
     def _tick_motor_locked(self):
         e = self.estado
@@ -391,6 +395,7 @@ class SimuladorToldo:
                 "humedad": e["humedad"],
                 "lluvia": e["lluvia"],
                 "lluvia_raw": e["lluvia_raw"],
+                "intensidad_lluvia": e.get("intensidad_lluvia", 3 if e["lluvia"] else 0),
             },
             "actuadores": {
                 "toldo": e["toldo"],
@@ -629,6 +634,13 @@ class SimuladorToldo:
                 if nuevo != self.estado["umbral_lluvia"]:
                     self.estado["umbral_lluvia"] = nuevo
                     cambios.append(f"umbral_lluvia={nuevo}")
+                    # Re-evaluar detección física de lluvia con la nueva sensibilidad
+                    nueva_det = self.estado["lluvia_raw"] <= nuevo
+                    self._set_lluvia_locked(
+                        nueva_det,
+                        raw_explicito=self.estado["lluvia_raw"],
+                        intensidad=self.estado.get("intensidad_lluvia", 0),
+                    )
 
             if "umbral_humedad" in body:
                 nuevo = round(max(10.0, min(100.0, float(body["umbral_humedad"]))), 1)
@@ -658,13 +670,18 @@ class SimuladorToldo:
         self._flush_eventos_csv()
         return True, resp
 
-    def _set_lluvia_locked(self, nueva_lluvia, raw_explicito=None):
+    def _set_lluvia_locked(self, nueva_lluvia, raw_explicito=None, intensidad=None):
         anterior = self.estado["lluvia"]
         self.estado["lluvia"] = bool(nueva_lluvia)
         if raw_explicito is not None:
             self.estado["lluvia_raw"] = max(0, min(4095, int(raw_explicito)))
         else:
             self.estado["lluvia_raw"] = 950 if self.estado["lluvia"] else 3950
+
+        if intensidad is not None:
+            self.estado["intensidad_lluvia"] = max(0, min(3, int(intensidad)))
+        else:
+            self.estado["intensidad_lluvia"] = 3 if self.estado["lluvia"] else 0
 
         if self.estado["lluvia"] != anterior:
             if self.estado["lluvia"]:
@@ -755,18 +772,23 @@ class SimuladorToldo:
 
             elif accion == "ESCENARIO":
                 escenario = str(body.get("escenario", "")).strip().upper()
+                # (luz, temp, hum, lluvia_raw, intensidad_visual 0..3)
                 escenarios = {
-                    "ESTABLE": (900, 24.0, 45.0, False, 3950),
-                    "SOL_INTENSO": (3100, 35.5, 35.0, False, 3950),
-                    "LLUVIA": (450, 20.5, 82.0, True, 950),
+                    "ESTABLE": (900, 24.0, 45.0, 3950, 0),
+                    "SOL_INTENSO": (3100, 35.5, 35.0, 3950, 0),
+                    "UNA_GOTA": (1050, 23.0, 52.0, 3550, 1),
+                    "LLOVIZNA": (720, 21.5, 56.0, 2400, 2),
+                    "LLUVIA": (420, 19.5, 82.0, 950, 3),
+                    "LLUVIA_FUERTE": (420, 19.5, 82.0, 950, 3),
                 }
                 if escenario not in escenarios:
                     raise ValueError(f"Escenario no soportado: {escenario}")
-                luz, temp, hum, lluvia, lluvia_raw = escenarios[escenario]
+                luz, temp, hum, lluvia_raw, intensidad = escenarios[escenario]
                 self.estado["luz"] = luz
                 self.estado["temperatura"] = temp
                 self.estado["humedad"] = hum
-                self._set_lluvia_locked(lluvia, raw_explicito=lluvia_raw)
+                detecta_lluvia = (intensidad > 0) and (lluvia_raw <= self.estado["umbral_lluvia"])
+                self._set_lluvia_locked(detecta_lluvia, raw_explicito=lluvia_raw, intensidad=intensidad)
                 self._evaluar_logica_locked()
 
             else:

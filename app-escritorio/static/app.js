@@ -106,6 +106,9 @@ function actualizarUI(data) {
   const temp = Number(sensores.temperatura ?? 0);
   const hum = Number(sensores.humedad ?? 45.0);
   const lluvia = !!sensores.lluvia;
+  const intensidadLluvia = typeof sensores.intensidad_lluvia === "number"
+    ? sensores.intensidad_lluvia
+    : (lluvia ? 3 : 0);
   const uLuz = config.umbral_luz ?? 2000;
   const uTemp = config.umbral_temp ?? 30.0;
   const uHum = Number(config.umbral_humedad ?? 60.0);
@@ -126,6 +129,7 @@ function actualizarUI(data) {
       umbralLuz: uLuz,
       umbralTemp: uTemp,
       lluvia,
+      intensidadLluvia,
       motorMoviendo: moviendo,
       direccionMotor: actuadores.direccion_motor || "DETENIDO",
       velocidadMotor: Number(actuadores.velocidad_motor || 50.0),
@@ -188,11 +192,12 @@ function actualizarUI(data) {
   const manualNotice = getEl("manual-rules-notice");
   if (manualNotice) manualNotice.classList.toggle("hidden", esAuto);
 
-  const btnRain = getEl("btn-toggle-lluvia");
-  if (btnRain) {
-    btnRain.classList.toggle("active", lluvia);
-    btnRain.textContent = lluvia ? "Detener lluvia" : "Activar lluvia";
-  }
+  const btnGota = getEl("btn-esc-gota");
+  const btnLlovizna = getEl("btn-esc-llovizna");
+  const btnLluviaFuerte = getEl("btn-esc-lluvia");
+  if (btnGota) btnGota.classList.toggle("active", intensidadLluvia === 1);
+  if (btnLlovizna) btnLlovizna.classList.toggle("active", intensidadLluvia === 2);
+  if (btnLluviaFuerte) btnLluviaFuerte.classList.toggle("active", intensidadLluvia === 3);
 
   // 5. Panel Clima actual (con barra térmica a color)
   getEl("val-temp").textContent = `${temp.toFixed(1)} °C`;
@@ -208,8 +213,16 @@ function actualizarUI(data) {
   getEl("mark-hum").style.left = `${Math.min(100, Math.max(0, uHum))}%`;
 
   const elLluvia = getEl("val-lluvia");
-  elLluvia.textContent = lluvia ? "Lloviendo ahora" : "Sin lluvia";
-  elLluvia.classList.toggle("wet", lluvia);
+  if (intensidadLluvia === 1) {
+    elLluvia.textContent = lluvia ? "1 gota (detectada)" : "1 gota (bajo límite)";
+  } else if (intensidadLluvia === 2) {
+    elLluvia.textContent = lluvia ? "Llovizna ahora" : "Llovizna (bajo límite)";
+  } else if (intensidadLluvia === 3 || lluvia) {
+    elLluvia.textContent = "Lluvia fuerte";
+  } else {
+    elLluvia.textContent = "Sin lluvia";
+  }
+  elLluvia.classList.toggle("wet", lluvia || intensidadLluvia > 0);
   getEl("card-sensores").classList.toggle("alerta-lluvia", lluvia);
 
   const ledDot = getEl("led-dot");
@@ -940,10 +953,12 @@ function bindEvents() {
   getEl("btn-retraer").addEventListener("click", () => enviarControl("RETRAER"));
   getEl("btn-auto").addEventListener("click", () => enviarControl("AUTO"));
 
-  // Presets del simulador
+  // Presets del simulador (incluyendo 1 gota, llovizna y lluvia fuerte)
   getEl("btn-esc-estable").addEventListener("click", () => enviarControl("ESCENARIO", { escenario: "ESTABLE" }));
   getEl("btn-esc-sol").addEventListener("click", () => enviarControl("ESCENARIO", { escenario: "SOL_INTENSO" }));
-  getEl("btn-toggle-lluvia").addEventListener("click", () => enviarControl("TOGGLE_LLUVIA"));
+  getEl("btn-esc-gota").addEventListener("click", () => enviarControl("ESCENARIO", { escenario: "UNA_GOTA" }));
+  getEl("btn-esc-llovizna").addEventListener("click", () => enviarControl("ESCENARIO", { escenario: "LLOVIZNA" }));
+  getEl("btn-esc-lluvia").addEventListener("click", () => enviarControl("ESCENARIO", { escenario: "LLUVIA_FUERTE" }));
 
   // Sliders del simulador (visibles en su propia tarjeta)
   const slTemp = getEl("sim-slider-temp");
