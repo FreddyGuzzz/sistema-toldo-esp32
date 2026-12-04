@@ -1,4 +1,5 @@
 import os
+import socket
 import tkinter as tk
 from tkinter import ttk, messagebox
 import mysql.connector
@@ -8,6 +9,17 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
 IP_ESP32_DEFAULT = "http://10.175.6.49"
+
+
+def obtener_ip_local():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
 
 
 def cargar_password_db():
@@ -60,6 +72,8 @@ class AplicacionToldo:
         ttk.Button(barra_ip, text="Conectar / Leer ESP32", command=lambda: self.cargar_config_esp32(True)).pack(side="left")
         self.lbl_conn_esp = ttk.Label(barra_ip, text="Esperando conexión con ESP32...", foreground="#475569")
         self.lbl_conn_esp.pack(side="left", padx=12)
+        self.lbl_ip_pc = ttk.Label(barra_ip, text=f"IP de esta PC: {obtener_ip_local()}", font=("Arial", 9, "bold"), foreground="#1d4ed8")
+        self.lbl_ip_pc.pack(side="right", padx=6)
 
         notebook = ttk.Notebook(self.root)
         notebook.pack(fill="both", expand=True, padx=10, pady=10)
@@ -146,7 +160,9 @@ class AplicacionToldo:
         self.ent_fin.insert(0, ahora.strftime("%Y-%m-%d %H:%M:%S"))
         self.ent_fin.pack(side="left", padx=4)
 
-        ttk.Button(frame_filtro, text="Generar Gráficas", command=self.graficar_historial).pack(side="left", padx=8)
+        ttk.Button(frame_filtro, text="Generar Gráficas", command=self.graficar_historial).pack(side="left", padx=6)
+        ttk.Button(frame_filtro, text="Última hora", command=lambda: self.aplicar_rango_rapido("hora")).pack(side="left", padx=3)
+        ttk.Button(frame_filtro, text="Hoy", command=lambda: self.aplicar_rango_rapido("hoy")).pack(side="left", padx=3)
 
         self.fig, (self.ax1, self.ax2) = plt.subplots(2, 1, figsize=(9, 5), dpi=95)
         self.fig.tight_layout(pad=3.0)
@@ -155,21 +171,46 @@ class AplicacionToldo:
 
     def cargar_config_esp32(self, notificar=False):
         url = self.obtener_url_esp32()
+        ip_pc = obtener_ip_local()
+        if hasattr(self, "lbl_ip_pc"):
+            self.lbl_ip_pc.config(text=f"IP de esta PC: {ip_pc}")
         try:
-            r = requests.get(f"{url}/api/estado", timeout=2)
+            r = requests.get(f"{url}/api/estado", timeout=2.5)
             if r.status_code == 200:
                 cfg = r.json()["config"]
                 self.ent_luz.delete(0, tk.END); self.ent_luz.insert(0, cfg["umbral_luz"])
                 self.ent_lluvia.delete(0, tk.END); self.ent_lluvia.insert(0, cfg["umbral_lluvia"])
                 self.ent_hum.delete(0, tk.END); self.ent_hum.insert(0, cfg["umbral_humedad"])
                 self.ent_dur.delete(0, tk.END); self.ent_dur.insert(0, cfg["duracion_recorrido"])
-                self.lbl_conn_esp.config(text=f"ESP32 conectado ({url})", foreground="#15803d")
+
+                # Sincronizar automaticamente la IP actual de esta PC al ESP32 (util si DHCP cambia el lunes)
+                sync_msg = ""
+                if ip_pc != "127.0.0.1" and cfg.get("ip_pc") != ip_pc:
+                    try:
+                        requests.post(f"{url}/api/config", data={"ip_pc": ip_pc}, timeout=2)
+                        sync_msg = f" · TCP->PC sincronizado ({ip_pc})"
+                    except Exception:
+                        pass
+
+                self.lbl_conn_esp.config(text=f"ESP32 conectado ({url}){sync_msg}", foreground="#15803d")
                 if notificar:
-                    messagebox.showinfo("Conectado", f"Lectura exitosa desde {url}")
+                    messagebox.showinfo("Conectado", f"Lectura exitosa desde {url}\nIP PC sincronizada para MySQL: {ip_pc}")
         except Exception as e:
             self.lbl_conn_esp.config(text=f"Sin respuesta en {url}", foreground="#b91c1c")
             if notificar:
                 messagebox.showwarning("Sin conexión", f"No se pudo conectar a {url}:\n{e}")
+
+    def aplicar_rango_rapido(self, modo):
+        ahora = datetime.now()
+        if modo == "hoy":
+            inicio = ahora.replace(hour=0, minute=0, second=0, microsecond=0)
+        else:
+            inicio = ahora - timedelta(hours=1)
+        self.ent_inicio.delete(0, tk.END)
+        self.ent_inicio.insert(0, inicio.strftime("%Y-%m-%d %H:%M:%S"))
+        self.ent_fin.delete(0, tk.END)
+        self.ent_fin.insert(0, ahora.strftime("%Y-%m-%d %H:%M:%S"))
+        self.graficar_historial()
 
     def enviar_config_esp32(self):
         url = self.obtener_url_esp32()

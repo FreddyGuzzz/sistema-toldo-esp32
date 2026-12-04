@@ -1,10 +1,35 @@
 import os
 import socket
 import json
+from datetime import datetime
 import mysql.connector
 
 HOST_TCP = "0.0.0.0"
 PUERTO_TCP = 5000
+
+
+def obtener_ip_local():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+def normalizar_fecha_hora(raw_ts):
+    ahora = datetime.now()
+    if raw_ts:
+        try:
+            dt = datetime.strptime(str(raw_ts).strip(), "%Y-%m-%d %H:%M:%S")
+            # Si el ESP32 aun no sincronizo NTP (fecha vieja o desfase > 10 min), usar hora real de la PC
+            if abs((ahora - dt).total_seconds()) <= 600:
+                return dt.strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            pass
+    return ahora.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def cargar_password_db():
@@ -29,6 +54,8 @@ DB_CONFIG = {
 }
 
 def guardar_lectura(datos):
+    fecha_valida = normalizar_fecha_hora(datos.get("fecha_hora"))
+    datos["fecha_hora"] = fecha_valida
     conexion = mysql.connector.connect(**DB_CONFIG)
     cursor = conexion.cursor()
     sql = """
@@ -37,7 +64,7 @@ def guardar_lectura(datos):
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
     """
     valores = (
-        datos["fecha_hora"],
+        fecha_valida,
         datos["luz"],
         datos["lluvia"],
         datos["humedad"],
@@ -52,10 +79,12 @@ def guardar_lectura(datos):
     conexion.close()
 
 def iniciar_servidor():
+    ip_pc = obtener_ip_local()
     servidor = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     servidor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     servidor.bind((HOST_TCP, PUERTO_TCP))
     servidor.listen(5)
+    print(f"[RECOLECTOR TCP] IP actual de esta PC: {ip_pc}")
     print(f"[RECOLECTOR TCP] Escuchando conexiones del ESP32 en puerto {PUERTO_TCP}...")
 
     while True:
