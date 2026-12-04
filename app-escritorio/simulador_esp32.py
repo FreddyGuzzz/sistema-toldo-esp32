@@ -432,6 +432,7 @@ class SimuladorToldo:
         umbral_humedad = round(float(config.get("umbral_humedad", 60.0)), 1)
 
         # Compatibilidad dual: main.cpp (lluvia bool) y Toldo.ino (lluvia ADC entero 0..4095)
+        es_toldo_ino = "estado_toldo" in actuadores and "toldo" not in actuadores
         raw_lluvia_val = sensores.get("lluvia", raw.get("lluvia", False))
         if isinstance(raw_lluvia_val, (int, float)) and not isinstance(raw_lluvia_val, bool) and raw_lluvia_val > 1:
             lluvia_raw = int(raw_lluvia_val)
@@ -439,6 +440,15 @@ class SimuladorToldo:
         else:
             lluvia = _parse_bool(raw_lluvia_val)
             lluvia_raw = int(sensores.get("lluvia_raw", 950 if lluvia else 3950))
+
+        if not lluvia:
+            intensidad_lluvia = 0
+        elif lluvia_raw <= 1500:
+            intensidad_lluvia = 3
+        elif lluvia_raw <= 2800:
+            intensidad_lluvia = 2
+        else:
+            intensidad_lluvia = 1
 
         luz = int(sensores.get("luz", raw.get("luz", 0)))
         temperatura = round(float(sensores.get("temperatura", raw.get("temperatura", 0.0))), 1)
@@ -466,7 +476,10 @@ class SimuladorToldo:
 
         toldo_raw = actuadores.get("toldo", actuadores.get("estado_toldo", raw.get("toldo", "EN_REPOSO")))
         toldo_up = str(toldo_raw).strip().upper()
-        if toldo_up in {"EXTENDIDO", "ABIERTO"} or "EXTEND" in toldo_up:
+        if es_toldo_ino:
+            # En Toldo.ino: CERRADO = toldo extendido protegiendo, ABIERTO = toldo recogido
+            toldo = "EXTENDIDO" if toldo_up in {"CERRADO", "CERRANDO"} else "EN_REPOSO"
+        elif toldo_up in {"EXTENDIDO", "ABIERTO"} or "EXTEND" in toldo_up:
             toldo = "EXTENDIDO"
         else:
             toldo = "EN_REPOSO"
@@ -495,6 +508,7 @@ class SimuladorToldo:
                 "humedad": humedad,
                 "lluvia": lluvia,
                 "lluvia_raw": lluvia_raw,
+                "intensidad_lluvia": intensidad_lluvia,
             },
             "actuadores": {
                 "toldo": toldo,
@@ -564,17 +578,24 @@ class SimuladorToldo:
                 }
                 return base
 
-    def _reenviar_post_esp32(self, ruta, payload):
+    def _reenviar_post_esp32(self, ruta, payload, form_mode=False):
         with self.lock:
             esp32_url = self.fuente["esp32_url"]
 
         try:
             if requests is not None:
-                resp = requests.post(
-                    f"{esp32_url}{ruta}",
-                    json=payload,
-                    timeout=ESP32_TIMEOUT_SEG,
-                )
+                if form_mode:
+                    resp = requests.post(
+                        f"{esp32_url}{ruta}",
+                        data=payload,
+                        timeout=ESP32_TIMEOUT_SEG,
+                    )
+                else:
+                    resp = requests.post(
+                        f"{esp32_url}{ruta}",
+                        json=payload,
+                        timeout=ESP32_TIMEOUT_SEG,
+                    )
                 resp.raise_for_status()
                 data = {}
                 if resp.content:
@@ -583,10 +604,16 @@ class SimuladorToldo:
                     except ValueError:
                         data = {"raw": resp.text}
             else:
+                if form_mode:
+                    encoded = urllib.parse.urlencode(payload).encode("utf-8")
+                    ctype = "application/x-www-form-urlencoded"
+                else:
+                    encoded = json.dumps(payload).encode("utf-8")
+                    ctype = "application/json"
                 req = urllib.request.Request(
                     f"{esp32_url}{ruta}",
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    data=encoded,
+                    headers={"Content-Type": ctype},
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=ESP32_TIMEOUT_SEG) as resp:
@@ -613,7 +640,12 @@ class SimuladorToldo:
             modo_fuente = self.fuente["modo"]
 
         if modo_fuente == "ESP32_REAL":
-            return self._reenviar_post_esp32("/api/config", body)
+            # Toldo.ino lee form-urlencoded en /api/config
+            form_payload = {
+                k: v for k, v in body.items()
+                if k in {"umbral_luz", "umbral_lluvia", "umbral_humedad", "duracion_recorrido"}
+            }
+            return self._reenviar_post_esp32("/api/config", form_payload or body, form_mode=True)
 
         with self.lock:
             cambios = []
@@ -703,6 +735,20 @@ class SimuladorToldo:
             modo_fuente = self.fuente["modo"]
 
         if modo_fuente == "ESP32_REAL":
+            acc_in = str(body.get("accion", "")).strip().upper()
+            mapa_toldo_ino = {
+                "EXTENDER": "CERRAR",
+                "RETRAER": "ABRIR",
+                "AUTO": "AUTO",
+                "ABRIR": "ABRIR",
+                "CERRAR": "CERRAR",
+            }
+            if acc_in in mapa_toldo_ino:
+                return self._reenviar_post_esp32(
+                    "/api/config",
+                    {"accion": mapa_toldo_ino[acc_in]},
+                    form_mode=True,
+                )
             return self._reenviar_post_esp32("/api/control", body)
 
         accion = str(body.get("accion", "")).strip().upper()
