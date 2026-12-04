@@ -2,3 +2,6 @@
 __pycache__/
 *.csv
 venv/
+.venv/
+.env
+.env.local

@@ -5,8 +5,8 @@
 #include <ArduinoJson.h>
 
 // Credenciales de la red Wi-Fi (cambiar por la red local o hotspot del celular)
-const char* ssid = "NOMBRE_DE_TU_WIFI";
-const char* password = "CONTRASENA_DE_TU_WIFI";
+const char* ssid = "IoT_ITSON";
+const char* password = "lv323-750103";
 
 WebServer server(80);
 

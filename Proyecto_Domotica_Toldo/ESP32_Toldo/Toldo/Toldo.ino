@@ -8,9 +8,9 @@
 
 // CONFIGURACIÓN DE RED Y SERVIDOR TCP
 
-const char *SSID_WIFI = "MEGACABLE-599F";
-const char *PASS_WIFI = "UnJxvsnu";
-const char *IP_SERVIDOR_PC = "192.168.100.37";
+const char *SSID_WIFI = "IoT_ITSON";
+const char *PASS_WIFI = "lv323-750103";
+const char *IP_SERVIDOR_PC = "172.16.0.134";
 const uint16_t PUERTO_TCP = 5000;
 
 // PINES DE HARDWARE
