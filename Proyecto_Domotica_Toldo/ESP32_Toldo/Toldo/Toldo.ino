@@ -10,8 +10,10 @@
 
 const char *SSID_WIFI = "IoT_ITSON";
 const char *PASS_WIFI = "lv323-750103";
-const char *IP_SERVIDOR_PC = "172.16.0.134";
+String ipServidorPC = "172.16.0.134";
 const uint16_t PUERTO_TCP = 5000;
+unsigned long ultimoFalloTcpMs = 0;
+const unsigned long TCP_RETRY_BACKOFF_MS = 10000;
 
 // PINES DE HARDWARE
 const int MOTOR1_IN1 = 25;
@@ -179,20 +181,27 @@ void tareaSensadoYEnvioTCP() {
     }
   }
 
-  WiFiClient clienteTCP;
-  if (clienteTCP.connect(IP_SERVIDOR_PC, PUERTO_TCP)) {
-    String json = "{";
-    json += "\"fecha_hora\":\"" + ultimaFechaHora + "\",";
-    json += "\"luz\":" + String(ultimaLuz) + ",";
-    json += "\"lluvia\":" + String(ultimaLluvia) + ",";
-    json += "\"humedad\":" + String(ultimaHum, 1) + ",";
-    json += "\"temperatura\":" + String(ultimaTemp, 1) + ",";
-    json += "\"estado_toldo\":\"" + String(toldoAbierto ? "ABIERTO" : "CERRADO") + "\",";
-    json += "\"motivo_estado\":\"" + motivoEstado + "\",";
-    json += "\"modo_operacion\":\"" + String(modoAutomatico ? "AUTO" : "MANUAL") + "\"";
-    json += "}\n";
-    clienteTCP.print(json);
-    clienteTCP.stop();
+  unsigned long ahoraMs = millis();
+  bool puedeIntentarTcp = (ultimoFalloTcpMs == 0) || (ahoraMs - ultimoFalloTcpMs >= TCP_RETRY_BACKOFF_MS);
+  if (WiFi.status() == WL_CONNECTED && puedeIntentarTcp && ipServidorPC.length() >= 7) {
+    WiFiClient clienteTCP;
+    if (clienteTCP.connect(ipServidorPC.c_str(), PUERTO_TCP, 350)) {
+      ultimoFalloTcpMs = 0;
+      String json = "{";
+      json += "\"fecha_hora\":\"" + ultimaFechaHora + "\",";
+      json += "\"luz\":" + String(ultimaLuz) + ",";
+      json += "\"lluvia\":" + String(ultimaLluvia) + ",";
+      json += "\"humedad\":" + String(ultimaHum, 1) + ",";
+      json += "\"temperatura\":" + String(ultimaTemp, 1) + ",";
+      json += "\"estado_toldo\":\"" + String(toldoAbierto ? "ABIERTO" : "CERRADO") + "\",";
+      json += "\"motivo_estado\":\"" + motivoEstado + "\",";
+      json += "\"modo_operacion\":\"" + String(modoAutomatico ? "AUTO" : "MANUAL") + "\"";
+      json += "}\n";
+      clienteTCP.print(json);
+      clienteTCP.stop();
+    } else {
+      ultimoFalloTcpMs = ahoraMs;
+    }
   }
 }
 
@@ -215,9 +224,11 @@ void handleGetEstado() {
   json += "\"umbral_luz\":" + String(umbralLuzAbrir) + ",";
   json += "\"umbral_lluvia\":" + String(umbralLluviaCerrar) + ",";
   json += "\"umbral_humedad\":" + String(umbralHumCerrar, 1) + ",";
-  json += "\"duracion_recorrido\":" + String(duracionRecorrido);
+  json += "\"duracion_recorrido\":" + String(duracionRecorrido) + ",";
+  json += "\"ip_pc\":\"" + ipServidorPC + "\"";
   json += "}}";
 
+  server.sendHeader("Access-Control-Allow-Origin", "*");
   server.send(200, "application/json", json);
 }
 
@@ -230,6 +241,14 @@ void handlePostConfig() {
     umbralHumCerrar = server.arg("umbral_humedad").toFloat();
   if (server.hasArg("duracion_recorrido"))
     duracionRecorrido = server.arg("duracion_recorrido").toInt();
+  if (server.hasArg("ip_pc")) {
+    String nuevaIp = server.arg("ip_pc");
+    nuevaIp.trim();
+    if (nuevaIp.length() >= 7) {
+      ipServidorPC = nuevaIp;
+      ultimoFalloTcpMs = 0;
+    }
+  }
 
   if (server.hasArg("accion")) {
     String acc = server.arg("accion");

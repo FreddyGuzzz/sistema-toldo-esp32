@@ -54,6 +54,7 @@ bool WiFiManagerESP::checkInternetAccess() {
     if (!isConnectedToWiFi()) return false;
 
     HTTPClient http;
+    http.setTimeout(3000);
     WiFiClient client; // HTTP simple (no TLS) para generate_204
     if (!http.begin(client, testURL)) {
         return false;
@@ -78,6 +79,7 @@ bool WiFiManagerESP::authenticateCaptivePortal() {
     tls.setInsecure(); // Solo pruebas: desactiva validación de certificado
 
     HTTPClient http;
+    http.setTimeout(4000);
 
     // Datos POST (ajústalos si el portal cambia parámetros)
     String postData = "mode=191&username=" + String(_username)

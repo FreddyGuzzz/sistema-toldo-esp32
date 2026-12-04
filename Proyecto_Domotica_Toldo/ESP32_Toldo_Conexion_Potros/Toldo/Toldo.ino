@@ -15,8 +15,11 @@ const char* PASS_WIFI = "";
 const char* user = "00000252524";
 const char* pass = "74231Guz";
 WiFiManagerESP WiFiManager(SSID_WIFI, PASS_WIFI, user, pass);
-const char* IP_SERVIDOR_PC = "10.178.5.254";
+String ipServidorPC = "10.178.5.254";
 const uint16_t PUERTO_TCP = 5000;
+unsigned long ultimoFalloTcpMs = 0;
+const unsigned long TCP_RETRY_BACKOFF_MS = 10000;
+unsigned long ultimoCheckWifiMs = 0;
 
 // PINES DE HARDWARE
 const int MOTOR1_IN1 = 25;
@@ -47,7 +50,7 @@ int ultimaLuz = 0;
 int ultimaLluvia = 0;
 float ultimaHum = 0.0;
 float ultimaTemp = 0.0;
-String ultimaFechaHora = "2026-12-04 00:00:00";
+String ultimaFechaHora = "2026-12-07 00:00:00";
 
 bool modoAutomatico = true;
 bool toldoAbierto = false;
@@ -79,7 +82,7 @@ String obtenerFechaHoraActual() {
   }
   unsigned long segs = millis() / 1000;
   char buf[25];
-  snprintf(buf, sizeof(buf), "2026-12-04 %02lu:%02lu:%02lu",
+  snprintf(buf, sizeof(buf), "2026-12-07 %02lu:%02lu:%02lu",
            (segs / 3600) % 24, (segs / 60) % 60, segs % 60);
   return String(buf);
 }
@@ -184,20 +187,27 @@ void tareaSensadoYEnvioTCP() {
     }
   }
 
-  WiFiClient clienteTCP;
-  if (clienteTCP.connect(IP_SERVIDOR_PC, PUERTO_TCP)) {
-    String json = "{";
-    json += "\"fecha_hora\":\"" + ultimaFechaHora + "\",";
-    json += "\"luz\":" + String(ultimaLuz) + ",";
-    json += "\"lluvia\":" + String(ultimaLluvia) + ",";
-    json += "\"humedad\":" + String(ultimaHum, 1) + ",";
-    json += "\"temperatura\":" + String(ultimaTemp, 1) + ",";
-    json += "\"estado_toldo\":\"" + String(toldoAbierto ? "ABIERTO" : "CERRADO") + "\",";
-    json += "\"motivo_estado\":\"" + motivoEstado + "\",";
-    json += "\"modo_operacion\":\"" + String(modoAutomatico ? "AUTO" : "MANUAL") + "\"";
-    json += "}\n";
-    clienteTCP.print(json);
-    clienteTCP.stop();
+  unsigned long ahoraMs = millis();
+  bool puedeIntentarTcp = (ultimoFalloTcpMs == 0) || (ahoraMs - ultimoFalloTcpMs >= TCP_RETRY_BACKOFF_MS);
+  if (WiFi.status() == WL_CONNECTED && puedeIntentarTcp && ipServidorPC.length() >= 7) {
+    WiFiClient clienteTCP;
+    if (clienteTCP.connect(ipServidorPC.c_str(), PUERTO_TCP, 350)) {
+      ultimoFalloTcpMs = 0;
+      String json = "{";
+      json += "\"fecha_hora\":\"" + ultimaFechaHora + "\",";
+      json += "\"luz\":" + String(ultimaLuz) + ",";
+      json += "\"lluvia\":" + String(ultimaLluvia) + ",";
+      json += "\"humedad\":" + String(ultimaHum, 1) + ",";
+      json += "\"temperatura\":" + String(ultimaTemp, 1) + ",";
+      json += "\"estado_toldo\":\"" + String(toldoAbierto ? "ABIERTO" : "CERRADO") + "\",";
+      json += "\"motivo_estado\":\"" + motivoEstado + "\",";
+      json += "\"modo_operacion\":\"" + String(modoAutomatico ? "AUTO" : "MANUAL") + "\"";
+      json += "}\n";
+      clienteTCP.print(json);
+      clienteTCP.stop();
+    } else {
+      ultimoFalloTcpMs = ahoraMs;
+    }
   }
 }
 
@@ -220,9 +230,11 @@ void handleGetEstado() {
   json += "\"umbral_luz\":" + String(umbralLuzAbrir) + ",";
   json += "\"umbral_lluvia\":" + String(umbralLluviaCerrar) + ",";
   json += "\"umbral_humedad\":" + String(umbralHumCerrar, 1) + ",";
-  json += "\"duracion_recorrido\":" + String(duracionRecorrido);
+  json += "\"duracion_recorrido\":" + String(duracionRecorrido) + ",";
+  json += "\"ip_pc\":\"" + ipServidorPC + "\"";
   json += "}}";
 
+  server.sendHeader("Access-Control-Allow-Origin", "*");
   server.send(200, "application/json", json);
 }
 
@@ -235,6 +247,15 @@ void handlePostConfig() {
     umbralHumCerrar = server.arg("umbral_humedad").toFloat();
   if (server.hasArg("duracion_recorrido"))
     duracionRecorrido = server.arg("duracion_recorrido").toInt();
+  if (server.hasArg("ip_pc")) {
+    String nuevaIp = server.arg("ip_pc");
+    nuevaIp.trim();
+    if (nuevaIp.length() >= 7) {
+      ipServidorPC = nuevaIp;
+      ultimoFalloTcpMs = 0;
+      Serial.println("IP servidor PC actualizada dinamicamente a: " + ipServidorPC);
+    }
+  }
 
   if (server.hasArg("accion")) {
     String acc = server.arg("accion");
@@ -270,12 +291,19 @@ void setup() {
     Serial.println("Error montando LittleFS");
   }
 
-  WiFi.begin(SSID_WIFI, PASS_WIFI);
+  WiFiManager.connectToWiFi();
   while (WiFi.status() != WL_CONNECTED) {
-    delay(250);
+    delay(500);
     Serial.print(".");
+    if (millis() > 15000 && WiFi.status() != WL_CONNECTED) {
+      WiFiManager.connectToWiFi();
+    }
   }
-  Serial.println("\nWiFi conectado. IP ESP32: " + WiFi.localIP().toString());
+  Serial.println("\n========================================");
+  Serial.println("WiFi conectado a: " + WiFi.SSID());
+  Serial.println("IP ESP32 (abrir en navegador): http://" + WiFi.localIP().toString());
+  Serial.println("IP PC destino TCP 5000: " + ipServidorPC);
+  Serial.println("========================================");
 
   configTime(-7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
 
@@ -293,6 +321,14 @@ void loop() {
   server.handleClient();
   timerSensado.update();
   timerMotor.update();
+
+  if (millis() - ultimoCheckWifiMs >= 15000) {
+    ultimoCheckWifiMs = millis();
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("WiFi desconectado, reconectando a Potros_Wifi...");
+      WiFiManager.connectToWiFi();
+    }
+  }
 
   switch (estadoActual) {
     case ESTADO_REPOSO_CERRADO:
