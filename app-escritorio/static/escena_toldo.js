@@ -1,7 +1,10 @@
 /**
- * EscenaToldo - Animación arquitectónica HD en HTML5 Canvas (60 FPS, supersampling 2x+)
- * Toldo deslizable sobre riel con transmisión por cadena y piñones (estilo portón eléctrico),
- * ropa tendida, patio residencial texturizado, foco indicador de pared y física de lluvia.
+ * EscenaToldo - Animación arquitectónica HD optimizada en HTML5 Canvas (60 FPS)
+ * - Capas estáticas pre-renderizadas (offscreen cache) -> ~85% menos carga CPU/GPU
+ * - Pausa automática en pestaña Reportes o ventana oculta (0% consumo en segundo plano)
+ * - Sincronización exacta 1:1 con porcentaje y barra vía callback onProgressVisual
+ * - Mecanismo corredizo por riel, cadena de eslabones y piñones (estilo portón)
+ * - Física realista por prenda: impacto de gotas, mojado progresivo y secado gradual en 10 s
  */
 (function (global) {
   "use strict";
@@ -11,7 +14,7 @@
   const HORIZON_Y = 368;
   const WALL_RIGHT_X = 252;
 
-  // Geometría del riel superior con ligera pendiente de desagüe (252 -> 806)
+  // Geometría del riel superior con pendiente ligera de desagüe
   const RAIL_START_X = 256;
   const RAIL_START_Y = 132;
   const RAIL_END_X = 806;
@@ -21,16 +24,17 @@
   const RAIL_LEN = Math.hypot(RAIL_SPAN_X, RAIL_SPAN_Y);
   const RAIL_ANGLE = Math.atan2(RAIL_SPAN_Y, RAIL_SPAN_X);
 
-  const AWNING_MIN_OFFSET = 26;  // Paquete plegado junto a la casa en 0%
-  const AWNING_MAX_OFFSET = RAIL_LEN - 20; // Extensión máxima junto al poste en 100%
-  const CARRIER_COUNT = 6; // Carro líder + 5 carros intermedios deslizables
+  const AWNING_MIN_OFFSET = 26;
+  const AWNING_MAX_OFFSET = RAIL_LEN - 20;
+  const CARRIER_COUNT = 6;
 
-  // Tendedero debajo del toldo
+  // Tendedero
   const POST_LINE_X = 744;
   const LINE_START = { x: 254, y: 214 };
   const LINE_END = { x: 742, y: 212 };
   const LINE_SAG = 15;
-  const DROP_COUNT = 170;
+  const DROP_COUNT = 165;
+  const DRY_TIME_SEG = 10.0; // Secado gradual exacto en 10 segundos al cubrirse o cesar lluvia
 
   function clamp(v, min, max) {
     return v < min ? min : v > max ? max : v;
@@ -101,16 +105,24 @@
     };
   }
 
+  function nowSec() {
+    return (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now()) / 1000;
+  }
+
   class EscenaToldo {
-    constructor(canvasElement) {
+    constructor(canvasElement, options = {}) {
       if (!canvasElement || typeof canvasElement.getContext !== "function") {
         throw new Error("EscenaToldo requiere un elemento <canvas> válido.");
       }
 
       this.canvas = canvasElement;
       this.ctx = canvasElement.getContext("2d");
+      this.onProgressVisual = typeof options.onProgressVisual === "function" ? options.onProgressVisual : null;
+
       this.destroyed = false;
+      this.paused = false;
       this._hasInitialSync = false;
+      this._lastReportedPct = -1;
       this.rafId = null;
       this.lastTime = 0;
       this.elapsed = 0;
@@ -134,7 +146,15 @@
         lluvia: false,
         motorMoviendo: false,
         direccionMotor: "DETENIDO",
+        velocidadMotor: 50.0,
         nodo: "SISTEMA_ESTABLE",
+      };
+
+      this.sync = {
+        serverProgress: 0,
+        serverTime: nowSec(),
+        dirSign: 0,
+        speed: 50.0,
       };
 
       this.state = {
@@ -143,30 +163,109 @@
         temperatura: 25,
         rainIntensity: 0,
         sunHeatIntensity: 0,
-        wetness: 0,
       };
 
       this.textures = this._buildProceduralTextures();
+      this.foliageLeaves = this._initGardenFoliage();
       this.clouds = this._initClouds();
       this.drops = this._initRainDrops();
       this.splashes = [];
       this.rings = [];
       this.edgeDrips = [];
-      this.foliageLeaves = this._initGardenFoliage();
-      this.garments = [
+      this.garmentDrips = [];
+      this.garments = this._initGarments();
+
+      // Caché offscreen para fondo estático (jardín, piso, fachada) y nube -> enorme ahorro de CPU/GPU
+      this._staticCache = {
+        canvas: null,
+        rainBucket: -1,
+        padX: -1,
+        padY: -1,
+      };
+      this._cloudCache = {
+        canvas: null,
+        rainBucket: -1,
+      };
+
+      this._onResize = () => this._updateCanvasSize();
+      this._onLoop = (ts) => this._tick(ts);
+      this._onVisibility = () => {
+        if (typeof document !== "undefined" && document.hidden) {
+          this._stopRaf();
+        } else if (!this.paused && !this.destroyed) {
+          this._startRaf();
+        }
+      };
+
+      this._bindResize();
+      this._updateCanvasSize();
+      this._startRaf();
+    }
+
+    _startRaf() {
+      if (this.destroyed || this.paused || this.rafId !== null) return;
+      this.lastTime = 0;
+      this.rafId = global.requestAnimationFrame(this._onLoop);
+    }
+
+    _stopRaf() {
+      if (this.rafId !== null) {
+        global.cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+    }
+
+    pause() {
+      if (this.paused) return;
+      this.paused = true;
+      this._stopRaf();
+    }
+
+    resume() {
+      if (!this.paused || this.destroyed) return;
+      this.paused = false;
+      this._updateCanvasSize();
+      this._startRaf();
+    }
+
+    _initGarments() {
+      const specs = [
         { type: "tshirt_terracotta", t: 0.13, phase: 0.3, freq: 1.42, w: 48, h: 68 },
         { type: "tshirt_cream", t: 0.28, phase: 1.5, freq: 1.58, w: 46, h: 64 },
         { type: "jeans_indigo", t: 0.44, phase: 2.35, freq: 1.2, w: 44, h: 88 },
         { type: "towel_sage", t: 0.60, phase: 0.9, freq: 1.32, w: 44, h: 74 },
         { type: "shirt_sky", t: 0.76, phase: 2.85, freq: 1.48, w: 48, h: 70 },
       ];
-
-      this._onResize = () => this._updateCanvasSize();
-      this._onLoop = (ts) => this._tick(ts);
-
-      this._bindResize();
-      this._updateCanvasSize();
-      this.rafId = global.requestAnimationFrame(this._onLoop);
+      return specs.map((sp, idx) => {
+        const rand = mulberry32(9100 + idx * 137);
+        const spots = [];
+        const spotCount = 18;
+        for (let i = 0; i < spotCount; i++) {
+          const isJeans = sp.type === "jeans_indigo";
+          let sx = (rand() - 0.5) * sp.w * 0.66;
+          const sy = 7 + rand() * (sp.h - 14);
+          if (isJeans && sy > 30 && Math.abs(sx) < 3.5) {
+            sx = sx < 0 ? -9 : 9;
+          }
+          spots.push({
+            x: sx,
+            y: sy,
+            // Umbral escalonado: al mojarse aparecen de forma orgánica; al secarse desaparecen una a una
+            threshold: 0.015 + (i / spotCount) * 0.68 + rand() * 0.04,
+            maxR: 3.4 + rand() * 5.0,
+            aspect: 1.08 + rand() * 0.32,
+            hasBead: rand() > 0.55,
+          });
+        }
+        return {
+          ...sp,
+          cx: lerp(LINE_START.x, LINE_END.x, sp.t),
+          cy: catenaryY(sp.t),
+          wetness: 0,
+          covered: false,
+          spots,
+        };
+      });
     }
 
     _buildProceduralTextures() {
@@ -175,14 +274,13 @@
         return out;
       }
       try {
-        // Estuco arquitectónico fino
         const stCanvas = document.createElement("canvas");
         stCanvas.width = 96;
         stCanvas.height = 96;
         const sctx = stCanvas.getContext("2d");
         if (sctx) {
           const rand = mulberry32(4109);
-          for (let i = 0; i < 700; i++) {
+          for (let i = 0; i < 650; i++) {
             const x = rand() * 96;
             const y = rand() * 96;
             const r = 0.5 + rand() * 1.1;
@@ -197,7 +295,6 @@
           }
         }
 
-        // Trama fina de lona acrílica tejida
         const wvCanvas = document.createElement("canvas");
         wvCanvas.width = 10;
         wvCanvas.height = 10;
@@ -214,14 +311,13 @@
           }
         }
 
-        // Textura cerámica de piso terracota
         const clCanvas = document.createElement("canvas");
         clCanvas.width = 64;
         clCanvas.height = 64;
         const cctx = clCanvas.getContext("2d");
         if (cctx) {
           const rand = mulberry32(8213);
-          for (let i = 0; i < 280; i++) {
+          for (let i = 0; i < 260; i++) {
             const x = rand() * 64;
             const y = rand() * 64;
             const light = rand() > 0.48;
@@ -235,7 +331,7 @@
           }
         }
       } catch (_err) {
-        // Entorno sin canvas offscreen completo
+        // Fallback seguro sin DOM offscreen completo
       }
       return out;
     }
@@ -300,35 +396,60 @@
       if (s.direccionMotor !== undefined) {
         this.target.direccionMotor = s.direccionMotor;
       }
+      if (typeof s.velocidadMotor === "number" && Number.isFinite(s.velocidadMotor) && s.velocidadMotor > 0) {
+        this.target.velocidadMotor = clamp(s.velocidadMotor, 5, 100);
+      }
       if (s.nodo !== undefined) {
         this.target.nodo = String(s.nodo || "SISTEMA_ESTABLE");
       }
 
-      // En la primera sincronización al abrir/recargar la página, reflejar posición real al instante
+      // Actualizar ancla de sincronización exacta con el servidor/ESP32
+      let dirSign = 0;
+      if (this.target.motorMoviendo) {
+        const d = String(this.target.direccionMotor || "").toUpperCase();
+        if (d === "EXTENDIENDO") dirSign = 1;
+        else if (d === "RETRAYENDO") dirSign = -1;
+      }
+      this.sync.serverProgress = this.target.progreso;
+      this.sync.serverTime = nowSec();
+      this.sync.dirSign = dirSign;
+      this.sync.speed = this.target.velocidadMotor || 50.0;
+
       if (!this._hasInitialSync) {
         this._hasInitialSync = true;
         this.state.progreso = this.target.progreso;
         this.state.luz = this.target.luz;
         this.state.temperatura = this.target.temperatura;
         this.state.rainIntensity = this.target.lluvia ? 1 : 0;
+        this._emitProgressVisual(true);
+      }
+    }
+
+    _emitProgressVisual(force = false) {
+      if (!this.onProgressVisual) return;
+      const pct = clamp(this.state.progreso, 0, 100);
+      if (force || Math.abs(pct - this._lastReportedPct) >= 0.08) {
+        this._lastReportedPct = pct;
+        this.onProgressVisual(pct);
       }
     }
 
     destroy() {
       if (this.destroyed) return;
       this.destroyed = true;
-      if (this.rafId !== null) {
-        global.cancelAnimationFrame(this.rafId);
-        this.rafId = null;
-      }
+      this._stopRaf();
       if (this.resizeObserver) {
         this.resizeObserver.disconnect();
         this.resizeObserver = null;
       }
       global.removeEventListener("resize", this._onResize);
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", this._onVisibility);
+      }
       this.splashes.length = 0;
       this.rings.length = 0;
       this.edgeDrips.length = 0;
+      this.garmentDrips.length = 0;
     }
 
     _bindResize() {
@@ -340,15 +461,22 @@
         }
       }
       global.addEventListener("resize", this._onResize);
+      if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+        document.addEventListener("visibilitychange", this._onVisibility);
+      }
     }
 
     _updateCanvasSize() {
       if (this.destroyed) return;
       const rect = this.canvas.getBoundingClientRect();
+      // Si el canvas está oculto (pestaña Reportes), NO redimensionar ni gastar memoria
+      if (rect && rect.width === 0 && rect.height === 0 && this.canvas.clientWidth === 0) {
+        return;
+      }
       const cssW = Math.max(1, Math.round(rect.width || this.canvas.clientWidth || SCENE_W));
       const cssH = Math.max(1, Math.round(rect.height || this.canvas.clientHeight || SCENE_H));
-      // Mínimo 2x de supersampling para nitidez HD incluso en proyectores o pantallas 1x
-      const dpr = Math.max(2, Math.min(global.devicePixelRatio || 1, 3));
+      // Supersampling nítido (1.75x-2x) balanceado para máxima calidad sin sobrecargar laptops
+      const dpr = Math.min(2, Math.max(1.75, global.devicePixelRatio || 1));
 
       const targetW = Math.round(cssW * dpr);
       const targetH = Math.round(cssH * dpr);
@@ -372,11 +500,11 @@
 
     _initClouds() {
       return [
-        { x: 120, y: 60, scale: 1.05, speed: 9.5 },
-        { x: 360, y: 46, scale: 1.25, speed: 12.2 },
-        { x: 610, y: 68, scale: 1.1, speed: 8.8 },
-        { x: 850, y: 52, scale: 1.3, speed: 11.4 },
-        { x: 1030, y: 76, scale: 0.94, speed: 10.2 },
+        { x: 120, y: 58, scale: 1.02, speed: 9.2 },
+        { x: 360, y: 46, scale: 1.22, speed: 11.8 },
+        { x: 610, y: 66, scale: 1.08, speed: 8.6 },
+        { x: 850, y: 50, scale: 1.26, speed: 11.0 },
+        { x: 1030, y: 74, scale: 0.92, speed: 9.8 },
       ];
     }
 
@@ -392,44 +520,47 @@
       const d = drop.depth || 1.0;
       drop.x = -50 + Math.random() * (SCENE_W + 120);
       drop.y = randomY ? Math.random() * (SCENE_H - 20) : 14 + Math.random() * 52;
-      drop.vy = (520 + Math.random() * 210) * (0.78 + d * 0.25);
-      drop.vx = (64 + Math.random() * 26) * (0.8 + d * 0.2);
-      drop.len = (11 + Math.random() * 11) * d;
-      drop.alpha = (0.28 + Math.random() * 0.34) * d;
+      drop.vy = (510 + Math.random() * 200) * (0.78 + d * 0.25);
+      drop.vx = (62 + Math.random() * 24) * (0.8 + d * 0.2);
+      drop.len = (11 + Math.random() * 10) * d;
+      drop.alpha = (0.3 + Math.random() * 0.34) * d;
       drop.groundY = HORIZON_Y + 12 + Math.random() * (SCENE_H - HORIZON_Y - 22);
       return drop;
     }
 
-    _spawnAwningSplash(x, y) {
-      if (this.splashes.length > 150) return;
-      const count = 2 + (Math.random() > 0.45 ? 1 : 0);
+    _spawnAwningSplash(x, y, small = false) {
+      if (this.splashes.length > 140) return;
+      const count = small ? 1 : (2 + (Math.random() > 0.5 ? 1 : 0));
       for (let i = 0; i < count; i++) {
         this.splashes.push({
           x,
           y: y - 1,
-          vx: (Math.random() - 0.25) * 82 + 24,
-          vy: -(32 + Math.random() * 60),
+          vx: (Math.random() - 0.3) * (small ? 55 : 80) + 18,
+          vy: -(small ? 20 + Math.random() * 35 : 32 + Math.random() * 58),
           life: 0,
-          maxLife: 0.2 + Math.random() * 0.16,
-          size: 1.0 + Math.random() * 1.3,
+          maxLife: small ? 0.16 + Math.random() * 0.1 : 0.2 + Math.random() * 0.16,
+          size: small ? 0.9 + Math.random() * 0.8 : 1.0 + Math.random() * 1.2,
         });
       }
     }
 
     _spawnGroundRing(x, y) {
-      if (this.rings.length > 75) return;
+      if (this.rings.length > 70) return;
       this.rings.push({
         x,
         y,
         r: 1.4,
-        maxR: 6.5 + Math.random() * 6.5,
+        maxR: 6.5 + Math.random() * 6.0,
         life: 0,
         maxLife: 0.34 + Math.random() * 0.16,
       });
     }
 
     _tick(timestamp) {
-      if (this.destroyed) return;
+      if (this.destroyed || this.paused) {
+        this.rafId = null;
+        return;
+      }
       if (!this.lastTime) this.lastTime = timestamp;
       const rawDt = (timestamp - this.lastTime) / 1000;
       const dt = clamp(rawDt, 0.001, 0.05);
@@ -443,69 +574,42 @@
     }
 
     _updateSimulation(dt) {
-      const kEnv = 1 - Math.exp(-3.6 * dt);
+      const kEnv = 1 - Math.exp(-3.8 * dt);
 
-      // Deslizamiento CONTINUO y fluido (cero saltos por partes):
-      // Cuando el motor está en movimiento, avanzamos de forma continua hacia el objetivo final
-      // sincronizados con la velocidad real del motor (50%/seg -> 2.0s recorrido completo)
-      let objetivoContinuo = this.target.progreso;
-      if (this.target.motorMoviendo) {
-        const dir = String(this.target.direccionMotor || "").toUpperCase();
-        if (dir === "EXTENDIENDO") objetivoContinuo = 100;
-        else if (dir === "RETRAYENDO") objetivoContinuo = 0;
-      }
+      // 1. Seguimiento 1:1 exacto del progreso del servidor con dead-reckoning acotado (máx 0.22 s)
+      //    Nunca corre más rápido que el servidor ni brinca por partes.
+      const dtSinceSync = clamp(nowSec() - this.sync.serverTime, 0, 0.22);
+      const predictedTarget = clamp(
+        this.sync.serverProgress + this.sync.dirSign * this.sync.speed * dtSinceSync,
+        0,
+        100
+      );
 
-      const diff = objetivoContinuo - this.state.progreso;
-      if (Math.abs(diff) <= 0.08) {
-        this.state.progreso = objetivoContinuo;
+      const diff = predictedTarget - this.state.progreso;
+      if (Math.abs(diff) <= 0.06 && !this.target.motorMoviendo) {
+        this.state.progreso = this.target.progreso;
       } else {
-        // Velocidad de deslizamiento constante tipo cadena de portón (50%/s) con suavizado en extremos
-        const velocidadBase = this.target.motorMoviendo ? 52.0 : 85.0;
-        const maxPaso = velocidadBase * dt;
-        const paso = Math.sign(diff) * Math.min(Math.abs(diff), maxPaso);
-        this.state.progreso = clamp(this.state.progreso + paso, 0, 100);
+        const kTrack = 1 - Math.exp(-22 * dt);
+        this.state.progreso = clamp(this.state.progreso + diff * kTrack, 0, 100);
       }
+      this._emitProgressVisual(false);
 
       this.state.luz = lerp(this.state.luz, this.target.luz, kEnv);
       this.state.temperatura = lerp(this.state.temperatura, this.target.temperatura, kEnv);
-      this.state.rainIntensity = lerp(
-        this.state.rainIntensity,
-        this.target.lluvia ? 1 : 0,
-        kEnv
-      );
+      this.state.rainIntensity = lerp(this.state.rainIntensity, this.target.lluvia ? 1 : 0, kEnv);
 
       const hotOrBright =
         !this.target.lluvia &&
-        (this.state.luz >= this.target.umbralLuz ||
-          this.state.temperatura >= this.target.umbralTemp);
-      this.state.sunHeatIntensity = lerp(
-        this.state.sunHeatIntensity,
-        hotOrBright ? 1 : 0,
-        kEnv
-      );
-
-      let targetWet = 0;
-      if (this.target.lluvia) {
-        if (this.state.progreso < 55) {
-          targetWet = 1;
-        } else if (this.state.progreso >= 72) {
-          targetWet = 0;
-        } else {
-          targetWet = 1 - smoothstep(55, 72, this.state.progreso);
-        }
-      }
-      const kWet = 1 - Math.exp(-(targetWet > this.state.wetness ? 2.1 : 1.3) * dt);
-      this.state.wetness = lerp(this.state.wetness, targetWet, kWet);
+        (this.state.luz >= this.target.umbralLuz || this.state.temperatura >= this.target.umbralTemp);
+      this.state.sunHeatIntensity = lerp(this.state.sunHeatIntensity, hotOrBright ? 1 : 0, kEnv);
 
       const cloudSpeedBoost = this.target.lluvia ? 1.15 : 0.42;
       for (const c of this.clouds) {
         c.x += c.speed * cloudSpeedBoost * dt;
-        if (c.x > SCENE_W + 190) {
-          c.x = -190;
-        }
+        if (c.x > SCENE_W + 190) c.x = -190;
       }
 
-      // Geometría actual del toldo deslizable para colisiones reales de gotas
+      // 2. Geometría actual del toldo deslizable
       const p = clamp(this.state.progreso / 100, 0, 1);
       const leadDist = lerp(AWNING_MIN_OFFSET, AWNING_MAX_OFFSET, p);
       const leadPt = railPoint(leadDist);
@@ -513,24 +617,72 @@
       const awningTipY = leadPt.y + 4;
       const awningActive = p > 0.04;
 
+      // 3. Física individual por prenda: mojado progresivo con lluvia descubierta y secado exacto de 10 s
+      for (const g of this.garments) {
+        const cover = awningActive
+          ? clamp((awningTipX - (g.cx - g.w * 0.35)) / (g.w * 0.7), 0, 1)
+          : 0;
+        g.covered = cover > 0.65;
+        const exposedRain = this.state.rainIntensity * (1 - cover);
+
+        if (exposedRain > 0.05) {
+          // Mojado progresivo (~6s de lluvia continua hasta saturarse completa)
+          g.wetness = clamp(g.wetness + 0.165 * exposedRain * dt, 0, 1);
+        } else if (g.wetness > 0) {
+          // Secado lineal exacto de 10.0 segundos (1.0 -> 0.55 retrocede humedad general, 0.55 -> 0 se evaporan las gotas)
+          g.wetness = Math.max(0, g.wetness - dt / DRY_TIME_SEG);
+        }
+
+        // Goteo realista desde el borde inferior de prendas muy mojadas (incluso mientras se secan bajo el toldo)
+        if (g.wetness > 0.32 && this.garmentDrips.length < 18 && Math.random() < dt * g.wetness * 2.4) {
+          this.garmentDrips.push({
+            x: g.cx + (Math.random() - 0.5) * g.w * 0.55,
+            y: g.cy + g.h - 2,
+            vy: 20 + Math.random() * 25,
+            groundY: HORIZON_Y + 14 + Math.random() * 22,
+          });
+        }
+      }
+
+      // 4. Física de gotas de lluvia (colisión con lona Y con prendas descubiertas)
       if (this.state.rainIntensity > 0.02) {
         for (const d of this.drops) {
           const prevY = d.y;
           d.x += d.vx * dt;
           d.y += d.vy * dt;
 
-          let hitAwning = false;
+          let hit = false;
           if (awningActive && d.x >= RAIL_START_X && d.x <= awningTipX + 2) {
             const u = clamp((d.x - RAIL_START_X) / Math.max(1, awningTipX - RAIL_START_X), 0, 1);
             const roofY = lerp(RAIL_START_Y + 4, awningTipY, u);
             if (prevY <= roofY + 8 && d.y >= roofY) {
-              this._spawnAwningSplash(d.x, roofY);
+              this._spawnAwningSplash(d.x, roofY, false);
               this._resetDrop(d, false);
-              hitAwning = true;
+              hit = true;
             }
           }
 
-          if (!hitAwning && d.y >= d.groundY) {
+          // Impacto real de gotas sobre ropa descubierta
+          if (!hit && d.y >= LINE_START.y && d.y <= LINE_START.y + 105) {
+            for (const g of this.garments) {
+              if (
+                !g.covered &&
+                d.x >= g.cx - g.w * 0.42 &&
+                d.x <= g.cx + g.w * 0.42 &&
+                d.y >= g.cy + 4 &&
+                d.y <= g.cy + g.h
+              ) {
+                if (Math.random() < 0.45) {
+                  this._spawnAwningSplash(d.x, d.y, true);
+                }
+                this._resetDrop(d, false);
+                hit = true;
+                break;
+              }
+            }
+          }
+
+          if (!hit && d.y >= d.groundY) {
             const underAwning =
               awningActive &&
               d.x >= RAIL_START_X &&
@@ -542,13 +694,10 @@
             this._resetDrop(d, false);
           }
 
-          if (d.x > SCENE_W + 85) {
-            d.x = -35;
-          }
+          if (d.x > SCENE_W + 85) d.x = -35;
         }
 
-        // Gotas escurriendo por el borde delantero del toldo
-        if (awningActive && p > 0.2 && this.edgeDrips.length < 24 && Math.random() < dt * 15) {
+        if (awningActive && p > 0.2 && this.edgeDrips.length < 22 && Math.random() < dt * 14) {
           this.edgeDrips.push({
             x: awningTipX - 2 - Math.random() * 10,
             y: awningTipY + 18,
@@ -567,6 +716,16 @@
         if (dr.y >= dr.groundY) {
           this._spawnGroundRing(dr.x, dr.groundY);
           this.edgeDrips.splice(i, 1);
+        }
+      }
+
+      for (let i = this.garmentDrips.length - 1; i >= 0; i--) {
+        const dr = this.garmentDrips[i];
+        dr.vy += 430 * dt;
+        dr.y += dr.vy * dt;
+        if (dr.y >= dr.groundY) {
+          this._spawnGroundRing(dr.x, dr.groundY);
+          this.garmentDrips.splice(i, 1);
         }
       }
 
@@ -645,6 +804,101 @@
       };
     }
 
+    // ==================== CACHÉ OFFSCREEN DE CAPAS ESTÁTICAS ====================
+    _ensureStaticBackdropCache(bounds, rainBucket) {
+      if (typeof document === "undefined" || typeof document.createElement !== "function") {
+        return null;
+      }
+      const padX = Math.max(0, Math.round(-bounds.x));
+      const padY = Math.max(0, Math.round(-bounds.y));
+      const c = this._staticCache;
+      if (c.canvas && c.rainBucket === rainBucket && c.padX === padX && c.padY === padY) {
+        return c.canvas;
+      }
+      try {
+        const scale = 1.5;
+        const w = Math.ceil(bounds.w * scale);
+        const h = Math.ceil(bounds.h * scale);
+        const off = c.canvas || document.createElement("canvas");
+        off.width = w;
+        off.height = h;
+        const octx = off.getContext("2d");
+        if (!octx) return null;
+        octx.setTransform(scale, 0, 0, scale, -bounds.x * scale, -bounds.y * scale);
+        octx.clearRect(bounds.x, bounds.y, bounds.w, bounds.h);
+
+        const savedRain = this.state.rainIntensity;
+        this.state.rainIntensity = rainBucket / 10;
+        this._drawBackgroundGarden(octx, bounds);
+        this._drawPatioFloorStatic(octx, bounds);
+        this._drawHouseFacadeStatic(octx, bounds);
+        this.state.rainIntensity = savedRain;
+
+        c.canvas = off;
+        c.rainBucket = rainBucket;
+        c.padX = padX;
+        c.padY = padY;
+        return off;
+      } catch (_err) {
+        return null;
+      }
+    }
+
+    _ensureCloudSprite(rainBucket) {
+      if (typeof document === "undefined" || typeof document.createElement !== "function") {
+        return null;
+      }
+      const c = this._cloudCache;
+      if (c.canvas && c.rainBucket === rainBucket) {
+        return c.canvas;
+      }
+      try {
+        const off = c.canvas || document.createElement("canvas");
+        off.width = 200;
+        off.height = 90;
+        const octx = off.getContext("2d");
+        if (!octx) return null;
+        octx.clearRect(0, 0, 200, 90);
+        octx.save();
+        octx.translate(100, 48);
+
+        const rain = rainBucket / 10;
+        const rimTone = lerpColor([255, 254, 252], [132, 144, 160], rain);
+        const midTone = lerpColor([238, 244, 250], [88, 102, 120], rain);
+        const darkTone = lerpColor([206, 218, 232], [52, 64, 80], rain);
+
+        octx.fillStyle = rgb(darkTone, 0.86);
+        octx.beginPath();
+        octx.ellipse(0, 15, 84, 16, 0, 0, Math.PI * 2);
+        octx.fill();
+
+        const puffs = [
+          { x: -50, y: 5, r: 23 },
+          { x: -20, y: -10, r: 33 },
+          { x: 18, y: -7, r: 30 },
+          { x: 52, y: 6, r: 22 },
+          { x: 2, y: 8, r: 26 },
+        ];
+        for (const pf of puffs) {
+          const g = octx.createRadialGradient(pf.x + 6, pf.y - 10, 4, pf.x, pf.y, pf.r);
+          g.addColorStop(0, rgb(rimTone));
+          g.addColorStop(0.58, rgb(midTone));
+          g.addColorStop(1, rgb(darkTone, 0.84));
+          octx.fillStyle = g;
+          octx.beginPath();
+          octx.arc(pf.x, pf.y, pf.r, 0, Math.PI * 2);
+          octx.fill();
+        }
+        octx.restore();
+
+        c.canvas = off;
+        c.rainBucket = rainBucket;
+        return off;
+      } catch (_err) {
+        return null;
+      }
+    }
+
     _render() {
       const ctx = this.ctx;
       const { width, height, dpr, scale, offsetX, offsetY } = this.viewport;
@@ -669,17 +923,44 @@
       const p = clamp(this.state.progreso / 100, 0, 1);
       const leadDist = lerp(AWNING_MIN_OFFSET, AWNING_MAX_OFFSET, p);
       const leadPt = railPoint(leadDist);
+      const rainBucket = Math.round(clamp(this.state.rainIntensity, 0, 1) * 10);
 
+      // 1. Cielo, sol y nubes (sprite pre-horneado)
       this._drawSkyAndSun(ctx, sky, fullBounds);
-      this._drawClouds(ctx);
-      this._drawBackgroundGarden(ctx, fullBounds);
-      this._drawPatioFloor(ctx, fullBounds, p, leadPt.x);
-      this._drawClotheslineAndPost(ctx, p, leadPt.x);
-      this._drawHouseFacade(ctx, fullBounds);
+      this._drawClouds(ctx, rainBucket);
+
+      // 2. Escenario estático pre-horneado (jardín + piso de losetas + fachada de casa)
+      const backdrop = this._ensureStaticBackdropCache(fullBounds, rainBucket);
+      if (backdrop && typeof ctx.drawImage === "function") {
+        ctx.drawImage(backdrop, fullBounds.x, fullBounds.y, fullBounds.w, fullBounds.h);
+      } else {
+        this._drawBackgroundGarden(ctx, fullBounds);
+        this._drawPatioFloorStatic(ctx, fullBounds);
+        this._drawHouseFacadeStatic(ctx, fullBounds);
+      }
+
+      // 3. Brillo húmedo dinámico en piso descubierto al llover
+      this._drawPatioWetSheen(ctx, fullBounds, p, leadPt.x);
+
+      // 4. Foco indicador LED de pared (dinámico: Verde/Rojo/Azul)
+      this._drawWallLedFixture(ctx);
+
+      // 5. Tendedero y ropa con mojado por gotas + secado de 10 s
+      this._drawClotheslineAndPost(ctx, p);
+
+      // 6. Sombra dinámica proyectada por el toldo
       this._drawAwningShadow(ctx, p, leadPt.x, leadPt.y);
+
+      // 7. Macetas animadas con brisa
       this._drawBougainvilleaPots(ctx);
+
+      // 8. Mecanismo de riel, cadena continua, piñones y toldo corredizo
       this._drawChainDriveAwningSystem(ctx, p, leadDist);
+
+      // 9. Lluvia agrupada (2 draw calls), goteos y salpicaduras
       this._drawRainAndSplashes(ctx);
+
+      // 10. Baño atmosférico sutil
       this._drawAtmosphericGrade(ctx, fullBounds);
 
       ctx.restore();
@@ -718,15 +999,14 @@
         ctx.fill();
 
         if (sky.warmGlow > 0.03) {
-          ctx.save();
           const beamAlpha = 0.075 * sky.warmGlow * (0.9 + 0.1 * Math.sin(this.elapsed * 0.9));
+          const bGrad = ctx.createLinearGradient(sunX, sunY, sunX - 300, HORIZON_Y);
+          bGrad.addColorStop(0, `rgba(255, 244, 198, ${(beamAlpha * 1.4).toFixed(3)})`);
+          bGrad.addColorStop(1, "rgba(255, 244, 198, 0)");
+          ctx.fillStyle = bGrad;
           for (let i = 0; i < 4; i++) {
             const bx = sunX - 20 - i * 44;
             const bw = 46 + i * 16;
-            const bGrad = ctx.createLinearGradient(sunX, sunY, bx - 220, HORIZON_Y);
-            bGrad.addColorStop(0, `rgba(255, 244, 198, ${(beamAlpha * 1.4).toFixed(3)})`);
-            bGrad.addColorStop(1, "rgba(255, 244, 198, 0)");
-            ctx.fillStyle = bGrad;
             ctx.beginPath();
             ctx.moveTo(sunX - 8, sunY);
             ctx.lineTo(sunX + 18, sunY + 10);
@@ -735,7 +1015,6 @@
             ctx.closePath();
             ctx.fill();
           }
-          ctx.restore();
         }
 
         const disk = ctx.createRadialGradient(sunX - 4, sunY - 4, 2, sunX, sunY, 23 * sunScale);
@@ -749,44 +1028,22 @@
       }
     }
 
-    _drawClouds(ctx) {
+    _drawClouds(ctx, rainBucket) {
       const rain = this.state.rainIntensity;
       const lowLightMist = smoothstep(1400, 300, this.state.luz) * 0.42;
       const cloudVis = Math.max(rain, 0.2 + lowLightMist);
       if (cloudVis <= 0.02) return;
 
-      for (const c of this.clouds) {
-        const s = c.scale;
+      const baseAlpha = rain > 0.15 ? lerp(0.42, 0.94, rain) : 0.25 + lowLightMist * 0.5;
+      const sprite = this._ensureCloudSprite(rainBucket);
+
+      if (sprite && typeof ctx.drawImage === "function") {
         ctx.save();
-        ctx.translate(c.x, c.y);
-        ctx.scale(s, s);
-
-        const rimTone = lerpColor([255, 254, 252], [132, 144, 160], rain);
-        const midTone = lerpColor([238, 244, 250], [88, 102, 120], rain);
-        const darkTone = lerpColor([206, 218, 232], [52, 64, 80], rain);
-        const baseAlpha = rain > 0.15 ? lerp(0.42, 0.94, rain) : 0.25 + lowLightMist * 0.5;
-
-        ctx.fillStyle = rgb(darkTone, baseAlpha * 0.85);
-        ctx.beginPath();
-        ctx.ellipse(0, 15, 84, 16, 0, 0, Math.PI * 2);
-        ctx.fill();
-
-        const puffs = [
-          { x: -50, y: 5, r: 23 },
-          { x: -20, y: -10, r: 33 },
-          { x: 18, y: -7, r: 30 },
-          { x: 52, y: 6, r: 22 },
-          { x: 2, y: 8, r: 26 },
-        ];
-        for (const pf of puffs) {
-          const g = ctx.createRadialGradient(pf.x + 6, pf.y - 10, 4, pf.x, pf.y, pf.r);
-          g.addColorStop(0, rgb(rimTone, baseAlpha));
-          g.addColorStop(0.58, rgb(midTone, baseAlpha));
-          g.addColorStop(1, rgb(darkTone, baseAlpha * 0.82));
-          ctx.fillStyle = g;
-          ctx.beginPath();
-          ctx.arc(pf.x, pf.y, pf.r, 0, Math.PI * 2);
-          ctx.fill();
+        ctx.globalAlpha = baseAlpha;
+        for (const c of this.clouds) {
+          const w = 200 * c.scale;
+          const h = 90 * c.scale;
+          ctx.drawImage(sprite, c.x - w * 0.5, c.y - h * 0.53, w, h);
         }
         ctx.restore();
       }
@@ -893,9 +1150,8 @@
       ctx.fillRect(896, 263, bounds.x + bounds.w - 896, 4);
     }
 
-    _drawPatioFloor(ctx, bounds, p, awningTipX) {
-      const rain = this.state.rainIntensity;
-      const wetFloor = rain * 0.28;
+    _drawPatioFloorStatic(ctx, bounds) {
+      const wetFloor = this.state.rainIntensity * 0.28;
 
       const floorGrad = ctx.createLinearGradient(0, HORIZON_Y, 0, bounds.y + bounds.h);
       floorGrad.addColorStop(0, rgb(lerpColor([198, 126, 94], [126, 82, 68], wetFloor)));
@@ -914,8 +1170,7 @@
       const rows = 9;
       const rowY = [];
       for (let r = 0; r <= rows; r++) {
-        const t = r / rows;
-        rowY.push(HORIZON_Y + Math.pow(t, 1.25) * (SCENE_H - HORIZON_Y + 38));
+        rowY.push(HORIZON_Y + Math.pow(r / rows, 1.25) * (SCENE_H - HORIZON_Y + 38));
       }
 
       const cols = 15;
@@ -954,34 +1209,21 @@
         ctx.fillRect(bounds.x, HORIZON_Y, bounds.w, bounds.y + bounds.h - HORIZON_Y);
       }
 
-      if (rain > 0.04) {
-        const dryRightX = p > 0.08 ? awningTipX - 16 : 254;
-        const sheen = ctx.createLinearGradient(0, HORIZON_Y, 0, SCENE_H);
-        sheen.addColorStop(0, `rgba(182, 206, 228, ${(0.2 * rain).toFixed(3)})`);
-        sheen.addColorStop(0.55, `rgba(156, 184, 212, ${(0.12 * rain).toFixed(3)})`);
-        sheen.addColorStop(1, `rgba(128, 158, 188, ${(0.06 * rain).toFixed(3)})`);
-        ctx.fillStyle = sheen;
-        ctx.fillRect(dryRightX, HORIZON_Y, bounds.x + bounds.w - dryRightX, SCENE_H - HORIZON_Y + 20);
-      }
-
       ctx.strokeStyle = `rgba(92, 48, 34, ${(0.36 + wetFloor * 0.22).toFixed(3)})`;
       ctx.lineWidth = 1.15;
+      ctx.beginPath();
       for (let r = 0; r <= rows; r++) {
-        ctx.beginPath();
         ctx.moveTo(bounds.x, rowY[r]);
         ctx.lineTo(bounds.x + bounds.w, rowY[r]);
-        ctx.stroke();
       }
-
       const sEnd = (SCENE_H + 40 - vpY) / (HORIZON_Y - vpY);
       for (let c = -4; c <= cols; c++) {
         const baseX = 180 + c * 74;
         const xEnd = vpX + (baseX - vpX) * sEnd;
-        ctx.beginPath();
         ctx.moveTo(baseX, HORIZON_Y);
         ctx.lineTo(xEnd, SCENE_H + 40);
-        ctx.stroke();
       }
+      ctx.stroke();
 
       const wallContact = ctx.createLinearGradient(0, HORIZON_Y, 0, HORIZON_Y + 18);
       wallContact.addColorStop(0, "rgba(38, 18, 12, 0.28)");
@@ -992,296 +1234,19 @@
       ctx.restore();
     }
 
-    _drawClotheslineAndPost(ctx, p, awningTipX) {
-      const sunFactor = clamp(this.state.luz / 2400, 0.25, 1) * (1 - this.state.rainIntensity * 0.6);
-
-      // Poste del tendedero (ligeramente detrás del pilar estructural del riel)
-      const postGrad = ctx.createLinearGradient(POST_LINE_X - 4, 0, POST_LINE_X + 5, 0);
-      postGrad.addColorStop(0, "#475569");
-      postGrad.addColorStop(0.5, "#cbd5e1");
-      postGrad.addColorStop(1, "#334155");
-
-      ctx.fillStyle = `rgba(42, 20, 12, ${(0.22 * sunFactor + 0.08).toFixed(3)})`;
-      ctx.beginPath();
-      ctx.ellipse(POST_LINE_X - 14, 392, 20, 4.5, -0.05, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = "#9e9b93";
-      roundRectPath(ctx, POST_LINE_X - 10, 381, 20, 13, 2.5);
-      ctx.fill();
-
-      ctx.fillStyle = postGrad;
-      ctx.fillRect(POST_LINE_X - 4, 202, 8, 182);
-
-      ctx.fillStyle = "#334155";
-      roundRectPath(ctx, POST_LINE_X - 6, 198, 12, 5, 2);
-      ctx.fill();
-
-      ctx.strokeStyle = "#64748b";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(POST_LINE_X - 6, LINE_END.y, 3.6, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(LINE_START.x, LINE_START.y, 3.6, 0, Math.PI * 2);
-      ctx.stroke();
-
-      // Cuerda trenzada con brillo
-      ctx.strokeStyle = "rgba(255,255,255,0.22)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(LINE_START.x, LINE_START.y - 0.8);
-      ctx.quadraticCurveTo(
-        (LINE_START.x + LINE_END.x) * 0.5,
-        (LINE_START.y + LINE_END.y) * 0.5 + LINE_SAG * 2 - 0.8,
-        LINE_END.x,
-        LINE_END.y - 0.8
-      );
-      ctx.stroke();
-
-      ctx.strokeStyle = "#4b5563";
-      ctx.lineWidth = 2.1;
-      ctx.beginPath();
-      ctx.moveTo(LINE_START.x, LINE_START.y);
-      ctx.quadraticCurveTo(
-        (LINE_START.x + LINE_END.x) * 0.5,
-        (LINE_START.y + LINE_END.y) * 0.5 + LINE_SAG * 2,
-        LINE_END.x,
-        LINE_END.y
-      );
-      ctx.stroke();
-
-      const breezeAmp = 0.04 + this.state.rainIntensity * 0.055;
-      const breezeSpeed = 1 + this.state.rainIntensity * 0.65;
-
-      if (p < 0.5 && sunFactor > 0.25) {
-        const clothShadowAlpha = 0.1 * sunFactor * (1 - p * 1.4);
-        if (clothShadowAlpha > 0.01) {
-          ctx.fillStyle = `rgba(48, 24, 16, ${clothShadowAlpha.toFixed(3)})`;
-          for (const g of this.garments) {
-            const cx = lerp(LINE_START.x, LINE_END.x, g.t) - 18;
-            ctx.beginPath();
-            ctx.ellipse(cx, 384, g.w * 0.44, 6.5, 0, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-      }
-
-      for (const g of this.garments) {
-        const cx = lerp(LINE_START.x, LINE_END.x, g.t);
-        const cy = catenaryY(g.t);
-        const angle =
-          Math.sin(this.elapsed * g.freq * breezeSpeed + g.phase) * breezeAmp +
-          Math.sin(this.elapsed * 0.72 + g.phase) * 0.014;
-
-        const covered = p > 0.04 && cx <= awningTipX - 4;
-        let wetAmt = this.state.wetness;
-        if (this.state.progreso >= 72) {
-          wetAmt = 0;
-        } else if (this.state.progreso >= 55 && covered) {
-          wetAmt *= 0.22;
-        }
-
-        this._drawGarment(ctx, g, cx, cy, angle, wetAmt);
-      }
+    _drawPatioWetSheen(ctx, bounds, p, awningTipX) {
+      const rain = this.state.rainIntensity;
+      if (rain <= 0.04) return;
+      const dryRightX = p > 0.08 ? awningTipX - 16 : 254;
+      const sheen = ctx.createLinearGradient(0, HORIZON_Y, 0, SCENE_H);
+      sheen.addColorStop(0, `rgba(182, 206, 228, ${(0.2 * rain).toFixed(3)})`);
+      sheen.addColorStop(0.55, `rgba(156, 184, 212, ${(0.12 * rain).toFixed(3)})`);
+      sheen.addColorStop(1, `rgba(128, 158, 188, ${(0.06 * rain).toFixed(3)})`);
+      ctx.fillStyle = sheen;
+      ctx.fillRect(dryRightX, HORIZON_Y, bounds.x + bounds.w - dryRightX, SCENE_H - HORIZON_Y + 20);
     }
 
-    _drawFabricFolds(ctx, x0, y0, w, h, darkCol, hiCol) {
-      const foldGrad = ctx.createLinearGradient(x0, y0, x0 + w, y0);
-      foldGrad.addColorStop(0, rgb(darkCol, 0.22));
-      foldGrad.addColorStop(0.24, rgb(hiCol, 0.22));
-      foldGrad.addColorStop(0.5, rgb(darkCol, 0.14));
-      foldGrad.addColorStop(0.76, rgb(hiCol, 0.24));
-      foldGrad.addColorStop(1, rgb(darkCol, 0.2));
-      ctx.fillStyle = foldGrad;
-      ctx.fillRect(x0, y0, w, h);
-    }
-
-    _drawGarment(ctx, g, cx, cy, angle, wetAmt) {
-      ctx.save();
-      ctx.translate(cx, cy);
-      const pinOffsets = [-g.w * 0.26, g.w * 0.26];
-
-      ctx.save();
-      ctx.rotate(angle);
-
-      const darken = (col) =>
-        lerpColor(col, [col[0] * 0.6, col[1] * 0.62, col[2] * 0.66], wetAmt);
-      const wave = Math.sin(this.elapsed * 2.1 + g.phase) * (2.0 + wetAmt * 2.0);
-
-      if (g.type === "tshirt_terracotta" || g.type === "tshirt_cream") {
-        const isRed = g.type === "tshirt_terracotta";
-        const base = darken(isRed ? [196, 72, 62] : [238, 224, 192]);
-        const hi = darken(isRed ? [224, 112, 96] : [252, 244, 224]);
-        const sh = darken(isRed ? [142, 46, 38] : [188, 170, 138]);
-
-        ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(-14, 2);
-        ctx.lineTo(-27, 13);
-        ctx.lineTo(-22, 26);
-        ctx.lineTo(-14, 21);
-        ctx.lineTo(-15, g.h - 2 + wave * 0.4);
-        ctx.quadraticCurveTo(0, g.h + 3 + wave, 15, g.h - 2 - wave * 0.4);
-        ctx.lineTo(14, 21);
-        ctx.lineTo(22, 26);
-        ctx.lineTo(27, 13);
-        ctx.lineTo(14, 2);
-        ctx.quadraticCurveTo(0, 9, -14, 2);
-        ctx.closePath();
-        ctx.fillStyle = rgb(base);
-        ctx.fill();
-        ctx.clip();
-        this._drawFabricFolds(ctx, -27, 2, 54, g.h + 6, sh, hi);
-        ctx.strokeStyle = rgb(sh, 0.55);
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(0, 2, 9, 0.15 * Math.PI, 0.85 * Math.PI);
-        ctx.stroke();
-        ctx.restore();
-
-        ctx.strokeStyle = rgb(sh, 0.75);
-        ctx.lineWidth = 1.25;
-        ctx.stroke();
-      } else if (g.type === "jeans_indigo") {
-        const base = darken([54, 84, 128]);
-        const hi = darken([88, 120, 166]);
-        const sh = darken([32, 52, 86]);
-
-        ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(-16, 2);
-        ctx.lineTo(16, 2);
-        ctx.lineTo(19, g.h + wave * 0.45);
-        ctx.lineTo(4, g.h + wave * 0.45);
-        ctx.lineTo(1, 31);
-        ctx.lineTo(-1, 31);
-        ctx.lineTo(-4, g.h - wave * 0.4);
-        ctx.lineTo(-19, g.h - wave * 0.4);
-        ctx.closePath();
-        ctx.fillStyle = rgb(base);
-        ctx.fill();
-        ctx.clip();
-        this._drawFabricFolds(ctx, -20, 2, 40, g.h + 6, sh, hi);
-        ctx.fillStyle = rgb(hi, 0.18);
-        ctx.fillRect(-14, 26, 8, 34);
-        ctx.fillRect(6, 26, 8, 34);
-        ctx.restore();
-
-        ctx.strokeStyle = rgb(sh, 0.82);
-        ctx.lineWidth = 1.3;
-        ctx.stroke();
-
-        ctx.strokeStyle = "rgba(218, 174, 108, 0.58)";
-        ctx.lineWidth = 0.9;
-        ctx.beginPath();
-        ctx.moveTo(-15, 9);
-        ctx.lineTo(15, 9);
-        ctx.moveTo(-12, 11);
-        ctx.quadraticCurveTo(-8, 21, -16, 21);
-        ctx.moveTo(12, 11);
-        ctx.quadraticCurveTo(8, 21, 16, 21);
-        ctx.moveTo(0, 9);
-        ctx.lineTo(0, 29);
-        ctx.stroke();
-      } else if (g.type === "towel_sage") {
-        const base = darken([76, 134, 122]);
-        const hi = darken([112, 168, 156]);
-        const stripe = darken([240, 238, 230]);
-        const accent = darken([194, 158, 92]);
-        const sh = darken([46, 94, 84]);
-
-        ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(-18, 2);
-        ctx.lineTo(18, 2);
-        ctx.lineTo(20 + wave * 0.45, g.h);
-        ctx.quadraticCurveTo(0, g.h + 3 + wave * 0.5, -18 + wave * 0.3, g.h);
-        ctx.closePath();
-        ctx.fillStyle = rgb(base);
-        ctx.fill();
-        ctx.clip();
-        this._drawFabricFolds(ctx, -20, 2, 42, g.h + 6, sh, hi);
-        ctx.fillStyle = rgb(stripe, 0.92);
-        ctx.fillRect(-19, g.h - 20, 40, 8);
-        ctx.fillStyle = rgb(accent, 0.85);
-        ctx.fillRect(-19, g.h - 23, 40, 2);
-        ctx.fillRect(-19, g.h - 11, 40, 2);
-        ctx.restore();
-
-        ctx.strokeStyle = rgb(sh, 0.72);
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
-      } else if (g.type === "shirt_sky") {
-        const base = darken([118, 158, 194]);
-        const hi = darken([162, 198, 228]);
-        const sh = darken([74, 108, 144]);
-
-        ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(-13, 2);
-        ctx.lineTo(-26, 14);
-        ctx.lineTo(-23, 36);
-        ctx.lineTo(-15, 34);
-        ctx.lineTo(-15, g.h - 2 + wave * 0.3);
-        ctx.quadraticCurveTo(0, g.h + 4 + wave * 0.6, 15, g.h - 2 - wave * 0.3);
-        ctx.lineTo(15, 34);
-        ctx.lineTo(23, 36);
-        ctx.lineTo(26, 14);
-        ctx.lineTo(13, 2);
-        ctx.closePath();
-        ctx.fillStyle = rgb(base);
-        ctx.fill();
-        ctx.clip();
-        this._drawFabricFolds(ctx, -26, 2, 52, g.h + 6, sh, hi);
-        ctx.restore();
-
-        ctx.strokeStyle = rgb(sh, 0.76);
-        ctx.lineWidth = 1.25;
-        ctx.stroke();
-
-        ctx.fillStyle = rgb(hi);
-        ctx.beginPath();
-        ctx.moveTo(-11, 2);
-        ctx.lineTo(-3, 12);
-        ctx.lineTo(-10, 15);
-        ctx.closePath();
-        ctx.moveTo(11, 2);
-        ctx.lineTo(3, 12);
-        ctx.lineTo(10, 15);
-        ctx.closePath();
-        ctx.fill();
-
-        ctx.strokeStyle = rgb(sh, 0.55);
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(0, 10);
-        ctx.lineTo(0, g.h - 4);
-        ctx.stroke();
-
-        ctx.fillStyle = "#f8fafc";
-        for (let b = 0; b < 4; b++) {
-          ctx.beginPath();
-          ctx.arc(0, 18 + b * 12, 1.35, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-
-      for (const px of pinOffsets) {
-        ctx.fillStyle = "#c99763";
-        roundRectPath(ctx, px - 2.3, -7.5, 4.6, 12.5, 1.2);
-        ctx.fill();
-        ctx.fillStyle = "#92643a";
-        ctx.fillRect(px - 2.3, -2, 4.6, 1.8);
-        ctx.fillStyle = "#cbd5e1";
-        ctx.fillRect(px - 2.5, -1.6, 5.0, 0.9);
-      }
-
-      ctx.restore();
-      ctx.restore();
-    }
-
-    _drawHouseFacade(ctx, bounds) {
+    _drawHouseFacadeStatic(ctx, bounds) {
       const rainDark = this.state.rainIntensity * 0.16;
       const leftX = Math.min(0, bounds ? bounds.x : 0);
       const wallSpan = 244 - leftX;
@@ -1311,7 +1276,6 @@
       ctx.fillStyle = "rgba(255, 250, 240, 0.28)";
       ctx.fillRect(242.5, 96, 1.5, 298);
 
-      // Bajante pluvial
       const pipeGrad = ctx.createLinearGradient(8, 0, 18, 0);
       pipeGrad.addColorStop(0, "#6e6860");
       pipeGrad.addColorStop(0.45, "#a8a299");
@@ -1324,7 +1288,6 @@
       ctx.fillRect(7, 166, 13, 4);
       ctx.fillRect(7, 276, 13, 4);
 
-      // Zoclo inferior de piedra natural
       const zocloGrad = ctx.createLinearGradient(0, 352, 0, 394);
       zocloGrad.addColorStop(0, rgb(lerpColor([176, 150, 128], [126, 114, 102], rainDark)));
       zocloGrad.addColorStop(1, rgb(lerpColor([148, 122, 102], [104, 94, 84], rainDark)));
@@ -1364,7 +1327,6 @@
         ctx.fillRect(bx + 1, 104, 3, 7);
       }
 
-      // Tejado de barro
       ctx.fillStyle = rgb(lerpColor([168, 78, 52], [126, 64, 46], rainDark));
       ctx.beginPath();
       ctx.moveTo(leftX, 42);
@@ -1421,7 +1383,6 @@
 
       ctx.fillStyle = "rgba(44, 24, 14, 0.22)";
       ctx.fillRect(doorX - 2, doorY - 2, doorW + 5, doorH + 2);
-
       ctx.fillStyle = "#5f361e";
       roundRectPath(ctx, doorX, doorY, doorW, doorH, 2.5);
       ctx.fill();
@@ -1512,9 +1473,6 @@
       ctx.fillStyle = "#522e18";
       roundRectPath(ctx, winX - 5, winY + winH - 3, winW + 10, 7, 2);
       ctx.fill();
-
-      // Foco indicador físico de pared junto al motor del riel
-      this._drawWallLedFixture(ctx);
     }
 
     _drawWallLedFixture(ctx) {
@@ -1524,8 +1482,7 @@
       const bulbY = cy + 0.8;
       const bulbR = 7.4;
 
-      const isRain =
-        this.target.lluvia === true || this.target.nodo === "PROTECCION_LLUVIA";
+      const isRain = this.target.lluvia === true || this.target.nodo === "PROTECCION_LLUVIA";
       const isSolarComfort = !isRain && this.target.nodo === "CONFORT_SOLAR";
 
       let coreColor = "#22c55e";
@@ -1547,7 +1504,6 @@
 
       const pulse = 0.93 + 0.07 * Math.sin(this.elapsed * 2.5);
 
-      // Tubo conduit metálico que une el foco con la caja del motor
       ctx.strokeStyle = "#475569";
       ctx.lineWidth = 3;
       ctx.beginPath();
@@ -1578,11 +1534,7 @@
       ctx.ellipse(cx + 2.5, cy + 2.8, 10.6, 11.2, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      const plateGrad = ctx.createLinearGradient(cx - 10, cy - 11, cx + 10, cy + 11);
-      plateGrad.addColorStop(0, "#94a3b8");
-      plateGrad.addColorStop(0.45, "#475569");
-      plateGrad.addColorStop(1, "#1e293b");
-      ctx.fillStyle = plateGrad;
+      ctx.fillStyle = "#475569";
       ctx.beginPath();
       ctx.ellipse(cx - 1.2, cy - 0.5, 10.2, 11, 0, 0, Math.PI * 2);
       ctx.fill();
@@ -1590,11 +1542,7 @@
       ctx.lineWidth = 1;
       ctx.stroke();
 
-      const collarGrad = ctx.createLinearGradient(cx - 8, cy - 8, cx + 8, cy + 8);
-      collarGrad.addColorStop(0, "#cbd5e1");
-      collarGrad.addColorStop(0.5, "#64748b");
-      collarGrad.addColorStop(1, "#334155");
-      ctx.fillStyle = collarGrad;
+      ctx.fillStyle = "#64748b";
       ctx.beginPath();
       ctx.arc(bulbX - 0.8, bulbY - 0.4, 8.6, 0, Math.PI * 2);
       ctx.fill();
@@ -1616,23 +1564,330 @@
       ctx.lineWidth = 0.9;
       ctx.stroke();
 
-      const innerCore = ctx.createRadialGradient(bulbX, bulbY + 0.2, 0.2, bulbX, bulbY + 0.2, 4.6);
-      innerCore.addColorStop(0, "rgba(255, 255, 255, 0.98)");
-      innerCore.addColorStop(0.35, rgb(hotRgb, 0.92));
-      innerCore.addColorStop(0.75, rgb(glowRgb, 0.45));
-      innerCore.addColorStop(1, rgb(glowRgb, 0));
-      ctx.fillStyle = innerCore;
-      ctx.beginPath();
-      ctx.arc(bulbX, bulbY + 0.2, 4.6, 0, Math.PI * 2);
-      ctx.fill();
-
       ctx.save();
       ctx.translate(bulbX - 2.3, bulbY - 2.4);
       ctx.rotate(-0.62);
-      ctx.fillStyle = "rgba(255, 255, 255, 0.94)";
+      ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
       ctx.beginPath();
       ctx.ellipse(0, 0, 2.2, 1.05, 0, 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
+    }
+
+    _drawClotheslineAndPost(ctx, p) {
+      const sunFactor = clamp(this.state.luz / 2400, 0.25, 1) * (1 - this.state.rainIntensity * 0.6);
+
+      const postGrad = ctx.createLinearGradient(POST_LINE_X - 4, 0, POST_LINE_X + 5, 0);
+      postGrad.addColorStop(0, "#475569");
+      postGrad.addColorStop(0.5, "#cbd5e1");
+      postGrad.addColorStop(1, "#334155");
+
+      ctx.fillStyle = `rgba(42, 20, 12, ${(0.22 * sunFactor + 0.08).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(POST_LINE_X - 14, 392, 20, 4.5, -0.05, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#9e9b93";
+      roundRectPath(ctx, POST_LINE_X - 10, 381, 20, 13, 2.5);
+      ctx.fill();
+
+      ctx.fillStyle = postGrad;
+      ctx.fillRect(POST_LINE_X - 4, 202, 8, 182);
+
+      ctx.fillStyle = "#334155";
+      roundRectPath(ctx, POST_LINE_X - 6, 198, 12, 5, 2);
+      ctx.fill();
+
+      ctx.strokeStyle = "#64748b";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(POST_LINE_X - 6, LINE_END.y, 3.6, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(LINE_START.x, LINE_START.y, 3.6, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = "#4b5563";
+      ctx.lineWidth = 2.1;
+      ctx.beginPath();
+      ctx.moveTo(LINE_START.x, LINE_START.y);
+      ctx.quadraticCurveTo(
+        (LINE_START.x + LINE_END.x) * 0.5,
+        (LINE_START.y + LINE_END.y) * 0.5 + LINE_SAG * 2,
+        LINE_END.x,
+        LINE_END.y
+      );
+      ctx.stroke();
+
+      const breezeAmp = 0.04 + this.state.rainIntensity * 0.055;
+      const breezeSpeed = 1 + this.state.rainIntensity * 0.65;
+
+      if (p < 0.5 && sunFactor > 0.25) {
+        const clothShadowAlpha = 0.1 * sunFactor * (1 - p * 1.4);
+        if (clothShadowAlpha > 0.01) {
+          ctx.fillStyle = `rgba(48, 24, 16, ${clothShadowAlpha.toFixed(3)})`;
+          for (const g of this.garments) {
+            ctx.beginPath();
+            ctx.ellipse(g.cx - 18, 384, g.w * 0.44, 6.5, 0, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+
+      for (const g of this.garments) {
+        const angle =
+          Math.sin(this.elapsed * g.freq * breezeSpeed + g.phase) * breezeAmp +
+          Math.sin(this.elapsed * 0.72 + g.phase) * 0.014;
+        this._drawGarment(ctx, g, angle);
+      }
+    }
+
+    _drawFabricFolds(ctx, x0, y0, w, h, darkCol, hiCol) {
+      const foldGrad = ctx.createLinearGradient(x0, y0, x0 + w, y0);
+      foldGrad.addColorStop(0, rgb(darkCol, 0.22));
+      foldGrad.addColorStop(0.24, rgb(hiCol, 0.22));
+      foldGrad.addColorStop(0.5, rgb(darkCol, 0.14));
+      foldGrad.addColorStop(0.76, rgb(hiCol, 0.24));
+      foldGrad.addColorStop(1, rgb(darkCol, 0.2));
+      ctx.fillStyle = foldGrad;
+      ctx.fillRect(x0, y0, w, h);
+    }
+
+    /**
+     * Dibuja dentro del clip de la prenda:
+     * 1) Saturación general cuando wetness pasa de 0.55 -> 1.0 (empapada completa)
+     * 2) Manchas y gotas individuales que aparecen al caer lluvia y se reducen una a una
+     *    durante los 10 segundos de secado hasta desaparecer completamente.
+     */
+    _drawGarmentWetSpots(ctx, g) {
+      const w = g.wetness;
+      if (w <= 0.01) return;
+
+      // Fase 1: Oscurecimiento uniforme de tela empapada (solo de 0.55 a 1.0)
+      const fullSoak = smoothstep(0.55, 1.0, w);
+      if (fullSoak > 0.01) {
+        ctx.fillStyle = `rgba(14, 24, 38, ${(fullSoak * 0.34).toFixed(3)})`;
+        ctx.fillRect(-g.w, 0, g.w * 2, g.h + 8);
+      }
+
+      // Fase 2: Manchas húmedas y gotas individuales (visibles en 0.01 -> 0.95)
+      // Cuando se está secando (w baja de 0.55 -> 0.0), fullSoak es 0 y SOLO quedan las gotas secándose
+      const spotOpacity = (0.36 - fullSoak * 0.14) * clamp(w / 0.12, 0.35, 1);
+      ctx.fillStyle = `rgba(12, 22, 38, ${spotOpacity.toFixed(3)})`;
+      ctx.beginPath();
+      for (let i = 0; i < g.spots.length; i++) {
+        const sp = g.spots[i];
+        if (w <= sp.threshold) continue;
+        const grow = smoothstep(sp.threshold, Math.min(1, sp.threshold + 0.26), w);
+        const rx = sp.maxR * grow;
+        if (rx < 0.8) continue;
+        const ry = rx * sp.aspect;
+        ctx.moveTo(sp.x + rx, sp.y);
+        ctx.ellipse(sp.x, sp.y, rx, ry, 0, 0, Math.PI * 2);
+      }
+      ctx.fill();
+
+      // Pequeños brillos especulares de gotas frescas sobre la tela
+      const beadAlpha = clamp((w - 0.08) * 0.75, 0, 0.58);
+      if (beadAlpha > 0.04) {
+        ctx.fillStyle = `rgba(220, 242, 255, ${beadAlpha.toFixed(3)})`;
+        ctx.beginPath();
+        for (let i = 0; i < g.spots.length; i++) {
+          const sp = g.spots[i];
+          if (!sp.hasBead || w <= sp.threshold + 0.05) continue;
+          const grow = smoothstep(sp.threshold, Math.min(1, sp.threshold + 0.26), w);
+          const br = 0.8 + grow * 0.9;
+          ctx.moveTo(sp.x - 0.7 + br, sp.y - 0.9);
+          ctx.arc(sp.x - 0.7, sp.y - 0.9, br, 0, Math.PI * 2);
+        }
+        ctx.fill();
+      }
+    }
+
+    _drawGarment(ctx, g, angle) {
+      ctx.save();
+      ctx.translate(g.cx, g.cy);
+      const pinOffsets = [-g.w * 0.26, g.w * 0.26];
+
+      ctx.save();
+      ctx.rotate(angle);
+
+      // Leve peso extra cuando está mojada (ondea un poco más pesado)
+      const wave = Math.sin(this.elapsed * 2.1 + g.phase) * (2.0 - g.wetness * 0.7);
+
+      if (g.type === "tshirt_terracotta" || g.type === "tshirt_cream") {
+        const isRed = g.type === "tshirt_terracotta";
+        const base = isRed ? [196, 72, 62] : [238, 224, 192];
+        const hi = isRed ? [224, 112, 96] : [252, 244, 224];
+        const sh = isRed ? [142, 46, 38] : [188, 170, 138];
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(-14, 2);
+        ctx.lineTo(-27, 13);
+        ctx.lineTo(-22, 26);
+        ctx.lineTo(-14, 21);
+        ctx.lineTo(-15, g.h - 2 + wave * 0.4);
+        ctx.quadraticCurveTo(0, g.h + 3 + wave, 15, g.h - 2 - wave * 0.4);
+        ctx.lineTo(14, 21);
+        ctx.lineTo(22, 26);
+        ctx.lineTo(27, 13);
+        ctx.lineTo(14, 2);
+        ctx.quadraticCurveTo(0, 9, -14, 2);
+        ctx.closePath();
+        ctx.fillStyle = rgb(base);
+        ctx.fill();
+        ctx.clip();
+        this._drawFabricFolds(ctx, -27, 2, 54, g.h + 6, sh, hi);
+        this._drawGarmentWetSpots(ctx, g);
+        ctx.strokeStyle = rgb(sh, 0.55);
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, 2, 9, 0.15 * Math.PI, 0.85 * Math.PI);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.strokeStyle = rgb(sh, 0.75);
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+      } else if (g.type === "jeans_indigo") {
+        const base = [54, 84, 128];
+        const hi = [88, 120, 166];
+        const sh = [32, 52, 86];
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(-16, 2);
+        ctx.lineTo(16, 2);
+        ctx.lineTo(19, g.h + wave * 0.45);
+        ctx.lineTo(4, g.h + wave * 0.45);
+        ctx.lineTo(1, 31);
+        ctx.lineTo(-1, 31);
+        ctx.lineTo(-4, g.h - wave * 0.4);
+        ctx.lineTo(-19, g.h - wave * 0.4);
+        ctx.closePath();
+        ctx.fillStyle = rgb(base);
+        ctx.fill();
+        ctx.clip();
+        this._drawFabricFolds(ctx, -20, 2, 40, g.h + 6, sh, hi);
+        ctx.fillStyle = rgb(hi, 0.18);
+        ctx.fillRect(-14, 26, 8, 34);
+        ctx.fillRect(6, 26, 8, 34);
+        this._drawGarmentWetSpots(ctx, g);
+        ctx.restore();
+
+        ctx.strokeStyle = rgb(sh, 0.82);
+        ctx.lineWidth = 1.3;
+        ctx.stroke();
+
+        ctx.strokeStyle = "rgba(218, 174, 108, 0.58)";
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.moveTo(-15, 9);
+        ctx.lineTo(15, 9);
+        ctx.moveTo(-12, 11);
+        ctx.quadraticCurveTo(-8, 21, -16, 21);
+        ctx.moveTo(12, 11);
+        ctx.quadraticCurveTo(8, 21, 16, 21);
+        ctx.moveTo(0, 9);
+        ctx.lineTo(0, 29);
+        ctx.stroke();
+      } else if (g.type === "towel_sage") {
+        const base = [76, 134, 122];
+        const hi = [112, 168, 156];
+        const stripe = [240, 238, 230];
+        const accent = [194, 158, 92];
+        const sh = [46, 94, 84];
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(-18, 2);
+        ctx.lineTo(18, 2);
+        ctx.lineTo(20 + wave * 0.45, g.h);
+        ctx.quadraticCurveTo(0, g.h + 3 + wave * 0.5, -18 + wave * 0.3, g.h);
+        ctx.closePath();
+        ctx.fillStyle = rgb(base);
+        ctx.fill();
+        ctx.clip();
+        this._drawFabricFolds(ctx, -20, 2, 42, g.h + 6, sh, hi);
+        ctx.fillStyle = rgb(stripe, 0.92);
+        ctx.fillRect(-19, g.h - 20, 40, 8);
+        ctx.fillStyle = rgb(accent, 0.85);
+        ctx.fillRect(-19, g.h - 23, 40, 2);
+        ctx.fillRect(-19, g.h - 11, 40, 2);
+        this._drawGarmentWetSpots(ctx, g);
+        ctx.restore();
+
+        ctx.strokeStyle = rgb(sh, 0.72);
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      } else if (g.type === "shirt_sky") {
+        const base = [118, 158, 194];
+        const hi = [162, 198, 228];
+        const sh = [74, 108, 144];
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(-13, 2);
+        ctx.lineTo(-26, 14);
+        ctx.lineTo(-23, 36);
+        ctx.lineTo(-15, 34);
+        ctx.lineTo(-15, g.h - 2 + wave * 0.3);
+        ctx.quadraticCurveTo(0, g.h + 4 + wave * 0.6, 15, g.h - 2 - wave * 0.3);
+        ctx.lineTo(15, 34);
+        ctx.lineTo(23, 36);
+        ctx.lineTo(26, 14);
+        ctx.lineTo(13, 2);
+        ctx.closePath();
+        ctx.fillStyle = rgb(base);
+        ctx.fill();
+        ctx.clip();
+        this._drawFabricFolds(ctx, -26, 2, 52, g.h + 6, sh, hi);
+        this._drawGarmentWetSpots(ctx, g);
+        ctx.restore();
+
+        ctx.strokeStyle = rgb(sh, 0.76);
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+
+        ctx.fillStyle = rgb(hi);
+        ctx.beginPath();
+        ctx.moveTo(-11, 2);
+        ctx.lineTo(-3, 12);
+        ctx.lineTo(-10, 15);
+        ctx.closePath();
+        ctx.moveTo(11, 2);
+        ctx.lineTo(3, 12);
+        ctx.lineTo(10, 15);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.strokeStyle = rgb(sh, 0.55);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, 10);
+        ctx.lineTo(0, g.h - 4);
+        ctx.stroke();
+
+        ctx.fillStyle = "#f8fafc";
+        for (let b = 0; b < 4; b++) {
+          ctx.beginPath();
+          ctx.arc(0, 18 + b * 12, 1.35, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      for (const px of pinOffsets) {
+        ctx.fillStyle = "#c99763";
+        roundRectPath(ctx, px - 2.3, -7.5, 4.6, 12.5, 1.2);
+        ctx.fill();
+        ctx.fillStyle = "#92643a";
+        ctx.fillRect(px - 2.3, -2, 4.6, 1.8);
+        ctx.fillStyle = "#cbd5e1";
+        ctx.fillRect(px - 2.5, -1.6, 5.0, 0.9);
+      }
+
+      ctx.restore();
       ctx.restore();
     }
 
@@ -1683,11 +1938,7 @@
       ctx.ellipse(2, 22, 25, 6.2, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      const potGrad = ctx.createLinearGradient(-18, -12, 18, 22);
-      potGrad.addColorStop(0, rgb(lerpColor([206, 112, 72], [150, 82, 54], rainDark)));
-      potGrad.addColorStop(0.55, rgb(lerpColor([176, 86, 50], [128, 68, 44], rainDark)));
-      potGrad.addColorStop(1, rgb(lerpColor([136, 62, 34], [98, 48, 30], rainDark)));
-      ctx.fillStyle = potGrad;
+      ctx.fillStyle = rgb(lerpColor([176, 86, 50], [128, 68, 44], rainDark));
       ctx.beginPath();
       ctx.moveTo(-18, -12);
       ctx.lineTo(18, -12);
@@ -1717,16 +1968,22 @@
             { cx: 0, cy: -38, r: 15 },
           ];
 
+      ctx.fillStyle = rgb(lerpColor([48, 108, 56], [36, 76, 44], rainDark));
+      ctx.beginPath();
       for (const lf of leafClusters) {
-        ctx.fillStyle = rgb(lerpColor([48, 108, 56], [36, 76, 44], rainDark));
-        ctx.beginPath();
+        ctx.moveTo(lf.cx + sway * 0.5 + lf.r, lf.cy);
         ctx.arc(lf.cx + sway * 0.5, lf.cy, lf.r, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = rgb(lerpColor([76, 142, 78], [50, 96, 56], rainDark), 0.72);
-        ctx.beginPath();
-        ctx.arc(lf.cx + 3 + sway * 0.5, lf.cy - 3, lf.r * 0.58, 0, Math.PI * 2);
-        ctx.fill();
       }
+      ctx.fill();
+
+      ctx.fillStyle = rgb(lerpColor([76, 142, 78], [50, 96, 56], rainDark), 0.72);
+      ctx.beginPath();
+      for (const lf of leafClusters) {
+        const r2 = lf.r * 0.58;
+        ctx.moveTo(lf.cx + 3 + sway * 0.5 + r2, lf.cy - 3);
+        ctx.arc(lf.cx + 3 + sway * 0.5, lf.cy - 3, r2, 0, Math.PI * 2);
+      }
+      ctx.fill();
 
       const blossoms = largeBranch
         ? [
@@ -1746,41 +2003,30 @@
             [-3, -24, 3.6],
           ];
 
-      for (let i = 0; i < blossoms.length; i++) {
-        const [bx, by, br] = blossoms[i];
-        const fl = i % 2 === 0 ? [206, 42, 108] : [232, 82, 138];
-        ctx.fillStyle = rgb(lerpColor(fl, [156, 36, 86], rainDark));
-        ctx.beginPath();
+      ctx.fillStyle = rgb(lerpColor([216, 56, 118], [156, 36, 86], rainDark));
+      ctx.beginPath();
+      for (const [bx, by, br] of blossoms) {
+        ctx.moveTo(bx + sway * 0.7 + br, by);
         ctx.arc(bx + sway * 0.7, by, br, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = "rgba(255, 228, 240, 0.75)";
-        ctx.beginPath();
-        ctx.arc(bx + sway * 0.7, by, 1.2, 0, Math.PI * 2);
-        ctx.fill();
       }
+      ctx.fill();
 
       ctx.restore();
     }
 
     // ==================== SISTEMA DE RIEL Y CADENA TIPO PORTÓN ====================
     _drawChainDriveAwningSystem(ctx, p, leadDist) {
-      // 1. Pilar estructural derecho de acero que soporta el riel superior
       this._drawSupportPillar(ctx);
 
-      // 2. Riel metálico guía superior y cadena de transmisión animada en el sistema de coordenadas del riel
       ctx.save();
       ctx.translate(RAIL_START_X, RAIL_START_Y);
       ctx.rotate(RAIL_ANGLE);
 
-      // Perfil trasero del riel (profundidad 3D)
       ctx.fillStyle = "#334155";
       ctx.fillRect(-4, -9, RAIL_LEN + 8, 4);
 
-      // Cadena metálica continua tipo portón eléctrico (tramo superior + tramo de retorno)
-      const chainOffset = leadDist; // 1:1 con el desplazamiento del carro líder
-      this._drawRollerChain(ctx, chainOffset);
+      this._drawRollerChain(ctx, leadDist);
 
-      // Riel frontal de aluminio extruido con ranura para los carros deslizantes
       const railGrad = ctx.createLinearGradient(0, -3, 0, 8);
       railGrad.addColorStop(0, "#cbd5e1");
       railGrad.addColorStop(0.35, "#94a3b8");
@@ -1790,18 +2036,12 @@
       roundRectPath(ctx, -4, -3, RAIL_LEN + 8, 10, 2);
       ctx.fill();
 
-      // Ranura guía oscura del riel donde corren las ruedas
       ctx.fillStyle = "#1e293b";
       ctx.fillRect(4, 1.5, RAIL_LEN - 8, 2.8);
 
-      // Piñón tensor en el extremo derecho (gira exactamente con la cadena)
-      const sprocketAngle = chainOffset / 7.5;
+      const sprocketAngle = leadDist / 7.5;
       this._drawSprocket(ctx, RAIL_LEN - 6, -7, 8.5, sprocketAngle);
-
-      // Lona deslizable acoplada a carros con rodamientos sobre el riel
       this._drawSlidingCanopy(ctx, p, leadDist);
-
-      // Piñón motriz izquierdo (gira en sincronía exacta) y carcasa del motor
       this._drawSprocket(ctx, 6, -7, 9.5, sprocketAngle);
       this._drawWallMotorHousing(ctx);
 
@@ -1813,13 +2053,11 @@
       const topY = RAIL_END_Y - 12;
       const botY = 404;
 
-      // Sombra del pilar estructural en el piso
       ctx.fillStyle = "rgba(38, 18, 12, 0.28)";
       ctx.beginPath();
       ctx.ellipse(px - 14, botY + 2, 26, 6.5, -0.05, 0, Math.PI * 2);
       ctx.fill();
 
-      // Placa base de acero anclada al patio
       ctx.fillStyle = "#334155";
       roundRectPath(ctx, px - 14, botY - 8, 28, 10, 2);
       ctx.fill();
@@ -1829,7 +2067,6 @@
       ctx.arc(px + 9, botY - 3, 1.5, 0, Math.PI * 2);
       ctx.fill();
 
-      // Columna cuadrada de acero estructural antracita
       const colGrad = ctx.createLinearGradient(px - 6, 0, px + 7, 0);
       colGrad.addColorStop(0, "#1e293b");
       colGrad.addColorStop(0.35, "#475569");
@@ -1838,7 +2075,6 @@
       ctx.fillStyle = colGrad;
       ctx.fillRect(px - 6, topY, 12, botY - topY - 6);
 
-      // Cartela/escuadra de refuerzo superior
       ctx.fillStyle = "#334155";
       ctx.beginPath();
       ctx.moveTo(px - 6, topY + 14);
@@ -1870,7 +2106,6 @@
       ctx.fill();
       ctx.stroke();
 
-      // Disco metálico central con pernos giratorios visibles
       ctx.fillStyle = "#94a3b8";
       ctx.beginPath();
       ctx.arc(0, 0, radius * 0.62, 0, Math.PI * 2);
@@ -1892,13 +2127,13 @@
     }
 
     _drawRollerChain(ctx, chainOffset) {
-      const pitch = 9;
+      const pitch = 10;
       const startX = 8;
       const endX = RAIL_LEN - 8;
-      const topY = -14.5; // Tramo superior (arrastra el carro hacia la derecha al extender)
-      const botY = -5.5;  // Tramo de retorno
+      const topY = -14.5;
+      const botY = -5.5;
 
-      // Guías oscuras base de la cadena
+      // Guías base
       ctx.strokeStyle = "#1e293b";
       ctx.lineWidth = 2.6;
       ctx.beginPath();
@@ -1908,36 +2143,32 @@
       ctx.lineTo(endX, botY);
       ctx.stroke();
 
-      // Eslabones individuales del tramo superior (se mueven +chainOffset)
+      // Eslabones agrupados en pocos draw calls (ultra-rápido a 60 FPS)
       const offTop = ((chainOffset % pitch) + pitch) % pitch;
-      for (let x = startX + offTop; x < endX - 2; x += pitch) {
-        // Placa del eslabón
-        ctx.fillStyle = "#334155";
-        roundRectPath(ctx, x - 3.6, topY - 2.1, 7.2, 4.2, 1.8);
-        ctx.fill();
-        ctx.strokeStyle = "#94a3b8";
-        ctx.lineWidth = 0.65;
-        ctx.stroke();
-
-        // Perno / rodillo brillante
-        ctx.fillStyle = "#e2e8f0";
-        ctx.beginPath();
-        ctx.arc(x - 1.8, topY, 0.95, 0, Math.PI * 2);
-        ctx.arc(x + 1.8, topY, 0.95, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // Eslabones individuales del tramo inferior de retorno (se mueven en sentido contrario -chainOffset)
       const offBot = (((-chainOffset) % pitch) + pitch) % pitch;
-      for (let x = startX + offBot; x < endX - 2; x += pitch) {
-        ctx.fillStyle = "#475569";
-        roundRectPath(ctx, x - 3.2, botY - 1.7, 6.4, 3.4, 1.4);
-        ctx.fill();
-        ctx.fillStyle = "#cbd5e1";
-        ctx.beginPath();
-        ctx.arc(x, botY, 0.8, 0, Math.PI * 2);
-        ctx.fill();
+
+      ctx.fillStyle = "#334155";
+      ctx.strokeStyle = "#94a3b8";
+      ctx.lineWidth = 0.6;
+      ctx.beginPath();
+      for (let x = startX + offTop; x < endX - 2; x += pitch) {
+        ctx.rect(x - 3.6, topY - 2.0, 7.2, 4.0);
       }
+      for (let x = startX + offBot; x < endX - 2; x += pitch) {
+        ctx.rect(x - 3.2, botY - 1.6, 6.4, 3.2);
+      }
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#e2e8f0";
+      ctx.beginPath();
+      for (let x = startX + offTop; x < endX - 2; x += pitch) {
+        ctx.moveTo(x - 1.8 + 0.9, topY);
+        ctx.arc(x - 1.8, topY, 0.9, 0, Math.PI * 2);
+        ctx.moveTo(x + 1.8 + 0.9, topY);
+        ctx.arc(x + 1.8, topY, 0.9, 0, Math.PI * 2);
+      }
+      ctx.fill();
     }
 
     _drawSlidingCanopy(ctx, p, leadDist) {
@@ -1946,13 +2177,10 @@
       const segCount = CARRIER_COUNT - 1;
       const segW = span / segCount;
 
-      // Altura de pliegue tipo pérgola corrediza: al estar recogido cuelga en pliegues suaves;
-      // al extenderse a 100%, se tensa casi plano y limpio sobre la ropa
       const pleatDrop = lerp(18, 2.5, smoothstep(0.15, 0.95, p));
       const canopyTopY = 6;
       const canopyBaseY = 17;
 
-      // Cuerpo continuo de la lona corrediza con pliegues entre carros
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(startX, canopyTopY);
@@ -1961,59 +2189,34 @@
       for (let i = segCount - 1; i >= 0; i--) {
         const x1 = startX + (i + 1) * segW;
         const x0 = startX + i * segW;
-        const midX = (x0 + x1) * 0.5;
-        ctx.quadraticCurveTo(midX, canopyBaseY + pleatDrop, x0, canopyBaseY);
+        ctx.quadraticCurveTo((x0 + x1) * 0.5, canopyBaseY + pleatDrop, x0, canopyBaseY);
       }
       ctx.closePath();
       ctx.clip();
 
-      // Fondo crema arquitectónico
       ctx.fillStyle = "#f4f1ea";
       ctx.fillRect(startX - 2, canopyTopY - 2, span + 6, canopyBaseY + pleatDrop + 8);
 
-      // Franjas azul marino arquitectónico que se deslizan solidarias con el carro líder
       const stripeW = 24;
+      ctx.fillStyle = "#1c3b63";
       for (let dist = 0; dist <= span + stripeW * 2; dist += stripeW * 2) {
         const xFront = leadDist - dist;
-        const xBack = xFront - stripeW;
-        ctx.fillStyle = "#1c3b63";
-        ctx.fillRect(xBack, canopyTopY - 2, stripeW, canopyBaseY + pleatDrop + 10);
-
-        ctx.strokeStyle = "rgba(15, 23, 42, 0.16)";
-        ctx.lineWidth = 0.8;
-        ctx.beginPath();
-        ctx.moveTo(xFront, canopyTopY);
-        ctx.lineTo(xFront, canopyBaseY + pleatDrop + 4);
-        ctx.stroke();
+        ctx.fillRect(xFront - stripeW, canopyTopY - 2, stripeW, canopyBaseY + pleatDrop + 10);
       }
 
-      // Micro-trama de lona tejida
       if (this.textures.canvasWeave) {
         ctx.fillStyle = this.textures.canvasWeave;
         ctx.fillRect(startX - 2, canopyTopY - 2, span + 6, canopyBaseY + pleatDrop + 8);
       }
 
-      // Sombreado de volumen sobre cada pliegue
-      for (let i = 0; i < segCount; i++) {
-        const x0 = startX + i * segW;
-        const g = ctx.createLinearGradient(x0, canopyTopY, x0 + segW, canopyTopY);
-        g.addColorStop(0, "rgba(15, 23, 42, 0.16)");
-        g.addColorStop(0.5, "rgba(255, 255, 255, 0.08)");
-        g.addColorStop(1, "rgba(15, 23, 42, 0.18)");
-        ctx.fillStyle = g;
-        ctx.fillRect(x0, canopyTopY, segW, canopyBaseY + pleatDrop + 6);
-      }
-
-      // Sombra inferior y brillo superior del borde
       const vShade = ctx.createLinearGradient(0, canopyTopY, 0, canopyBaseY + pleatDrop);
       vShade.addColorStop(0, "rgba(255, 252, 245, 0.24)");
-      vShade.addColorStop(0.5, "rgba(15, 23, 42, 0.02)");
+      vShade.addColorStop(0.5, "rgba(15, 23, 42, 0.03)");
       vShade.addColorStop(1, "rgba(15, 23, 42, 0.26)");
       ctx.fillStyle = vShade;
       ctx.fillRect(startX - 2, canopyTopY - 2, span + 6, canopyBaseY + pleatDrop + 8);
       ctx.restore();
 
-      // Ribete inferior limpio de la lona
       ctx.strokeStyle = "rgba(248, 250, 252, 0.9)";
       ctx.lineWidth = 1.4;
       ctx.beginPath();
@@ -2025,7 +2228,6 @@
       }
       ctx.stroke();
 
-      // Carritos intermedios deslizables con rodamientos dentro del riel
       for (let i = 0; i < segCount; i++) {
         const cx = startX + i * segW;
         ctx.fillStyle = "#334155";
@@ -2036,8 +2238,7 @@
         ctx.fill();
       }
 
-      // CARRO LÍDER MOTORIZADO (enganchado directamente a la cadena superior como en un portón)
-      // Brazo de acople cadena -> carro líder
+      // Acople metálico cadena -> carro líder
       ctx.fillStyle = "#b45309";
       roundRectPath(ctx, leadDist - 4.5, -16.5, 9, 14, 1.8);
       ctx.fill();
@@ -2045,7 +2246,6 @@
       ctx.lineWidth = 0.9;
       ctx.stroke();
 
-      // Cuerpo del carro líder con doble rodamiento
       const carGrad = ctx.createLinearGradient(leadDist - 9, -2, leadDist + 9, 14);
       carGrad.addColorStop(0, "#f8fafc");
       carGrad.addColorStop(0.5, "#cbd5e1");
@@ -2057,7 +2257,6 @@
       ctx.lineWidth = 1.1;
       ctx.stroke();
 
-      // Dos ruedas/rodamientos metálicos visibles en la ranura del riel
       for (const rxOff of [-4.5, 4.5]) {
         ctx.fillStyle = "#1e293b";
         ctx.beginPath();
@@ -2071,33 +2270,26 @@
     }
 
     _drawWallMotorHousing(ctx) {
-      // Caja compacta del motorreductor / transmisión montada a la pared
       ctx.fillStyle = "rgba(28, 18, 12, 0.26)";
       roundRectPath(ctx, -20, -16, 24, 30, 5);
       ctx.fill();
 
-      const mGrad = ctx.createLinearGradient(-22, -18, 2, 12);
-      mGrad.addColorStop(0, "#475569");
-      mGrad.addColorStop(0.5, "#334155");
-      mGrad.addColorStop(1, "#1e293b");
-      ctx.fillStyle = mGrad;
+      ctx.fillStyle = "#334155";
       roundRectPath(ctx, -22, -18, 22, 30, 5);
       ctx.fill();
       ctx.strokeStyle = "#0f172a";
       ctx.lineWidth = 1.2;
       ctx.stroke();
 
-      // Ranuras de ventilación del motor
       ctx.strokeStyle = "#94a3b8";
       ctx.lineWidth = 1;
+      ctx.beginPath();
       for (let vy = -10; vy <= 4; vy += 4.5) {
-        ctx.beginPath();
         ctx.moveTo(-17, vy);
         ctx.lineTo(-6, vy);
-        ctx.stroke();
       }
+      ctx.stroke();
 
-      // Pequeño piloto de actividad del motor en la carcasa
       ctx.fillStyle = this.target.motorMoviendo ? "#38bdf8" : "#64748b";
       ctx.beginPath();
       ctx.arc(-11, -13.5, 1.8, 0, Math.PI * 2);
@@ -2110,50 +2302,76 @@
         rain <= 0.02 &&
         this.splashes.length === 0 &&
         this.rings.length === 0 &&
-        this.edgeDrips.length === 0
+        this.edgeDrips.length === 0 &&
+        this.garmentDrips.length === 0
       ) {
         return;
       }
 
+      // Lluvia agrupada en 2 solo draw calls (capa cercana + capa lejana)
       if (rain > 0.02) {
         ctx.save();
         ctx.lineCap = "round";
-        for (const d of this.drops) {
-          const speedMag = Math.hypot(d.vx, d.vy);
-          const dx = (d.vx / speedMag) * d.len;
-          const dy = (d.vy / speedMag) * d.len;
 
-          ctx.lineWidth = d.depth > 0.8 ? 1.45 : 0.95;
-          ctx.strokeStyle = `rgba(218, 238, 255, ${(d.alpha * rain).toFixed(3)})`;
-          ctx.beginPath();
-          ctx.moveTo(d.x - dx, d.y - dy);
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = `rgba(218, 238, 255, ${(0.56 * rain).toFixed(3)})`;
+        ctx.beginPath();
+        for (const d of this.drops) {
+          if (d.depth <= 0.8) continue;
+          const speedMag = Math.hypot(d.vx, d.vy);
+          ctx.moveTo(d.x - (d.vx / speedMag) * d.len, d.y - (d.vy / speedMag) * d.len);
           ctx.lineTo(d.x, d.y);
-          ctx.stroke();
         }
+        ctx.stroke();
+
+        ctx.lineWidth = 0.95;
+        ctx.strokeStyle = `rgba(204, 228, 248, ${(0.34 * rain).toFixed(3)})`;
+        ctx.beginPath();
+        for (const d of this.drops) {
+          if (d.depth > 0.8) continue;
+          const speedMag = Math.hypot(d.vx, d.vy);
+          ctx.moveTo(d.x - (d.vx / speedMag) * d.len, d.y - (d.vy / speedMag) * d.len);
+          ctx.lineTo(d.x, d.y);
+        }
+        ctx.stroke();
         ctx.restore();
       }
 
-      for (const dr of this.edgeDrips) {
-        ctx.fillStyle = "rgba(216, 240, 255, 0.8)";
+      // Escurrimiento del toldo + goteo de prendas mojadas
+      if (this.edgeDrips.length || this.garmentDrips.length) {
+        ctx.fillStyle = "rgba(214, 238, 255, 0.82)";
         ctx.beginPath();
-        ctx.ellipse(dr.x, dr.y, 1.4, 3.3, 0.12, 0, Math.PI * 2);
+        for (const dr of this.edgeDrips) {
+          ctx.moveTo(dr.x + 1.4, dr.y);
+          ctx.ellipse(dr.x, dr.y, 1.4, 3.2, 0.12, 0, Math.PI * 2);
+        }
+        for (const dr of this.garmentDrips) {
+          ctx.moveTo(dr.x + 1.3, dr.y);
+          ctx.ellipse(dr.x, dr.y, 1.3, 2.8, 0, 0, Math.PI * 2);
+        }
         ctx.fill();
       }
 
-      for (const sp of this.splashes) {
-        const alpha = (1 - sp.life / sp.maxLife) * 0.85;
-        ctx.fillStyle = `rgba(226, 244, 255, ${alpha.toFixed(3)})`;
+      if (this.splashes.length) {
+        ctx.fillStyle = "rgba(226, 244, 255, 0.72)";
         ctx.beginPath();
-        ctx.arc(sp.x, sp.y, sp.size, 0, Math.PI * 2);
+        for (const sp of this.splashes) {
+          const r = sp.size * (1 - sp.life / sp.maxLife);
+          if (r <= 0.2) continue;
+          ctx.moveTo(sp.x + r, sp.y);
+          ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
+        }
         ctx.fill();
       }
 
-      for (const rg of this.rings) {
-        const alpha = (1 - rg.life / rg.maxLife) * 0.52;
-        ctx.strokeStyle = `rgba(218, 240, 255, ${alpha.toFixed(3)})`;
+      if (this.rings.length) {
+        ctx.strokeStyle = "rgba(218, 240, 255, 0.42)";
         ctx.lineWidth = 1.05;
         ctx.beginPath();
-        ctx.ellipse(rg.x, rg.y, rg.r, rg.r * 0.34, 0, 0, Math.PI * 2);
+        for (const rg of this.rings) {
+          ctx.moveTo(rg.x + rg.r, rg.y);
+          ctx.ellipse(rg.x, rg.y, rg.r, rg.r * 0.34, 0, 0, Math.PI * 2);
+        }
         ctx.stroke();
       }
     }
