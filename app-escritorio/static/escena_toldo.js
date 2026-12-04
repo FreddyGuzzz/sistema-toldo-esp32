@@ -144,6 +144,7 @@
         umbralLuz: 2000,
         umbralTemp: 30,
         lluvia: false,
+        intensidadLluvia: 0, // 0=seco, 1=1 gota (apenas va a llover), 2=llovizna, 3=lluvia fuerte
         motorMoviendo: false,
         direccionMotor: "DETENIDO",
         velocidadMotor: 50.0,
@@ -161,11 +162,12 @@
         progreso: 0,
         luz: 1100,
         temperatura: 25,
-        rainIntensity: 0,
+        rainIntensity: 0,  // 0.0 (seco), ~0.22 (1 gota), ~0.58 (llovizna), 1.0 (lluvia fuerte)
         sunHeatIntensity: 0,
       };
 
-      this.textures = this._buildProceduralTextures();
+      // Cero patrones CanvasPattern / canvas offscreen: dibujo 100% directo sobre this.ctx
+      // para eliminar por completo cualquier fallo de textura GPU al recargar en Chromium/Windows.
       this.foliageLeaves = this._initGardenFoliage();
       this.clouds = this._initClouds();
       this.drops = this._initRainDrops();
@@ -258,74 +260,6 @@
       });
     }
 
-    _buildProceduralTextures() {
-      const out = { stucco: null, canvasWeave: null, clay: null };
-      if (typeof document === "undefined" || typeof document.createElement !== "function") {
-        return out;
-      }
-      try {
-        const stCanvas = document.createElement("canvas");
-        stCanvas.width = 96;
-        stCanvas.height = 96;
-        const sctx = stCanvas.getContext("2d");
-        if (sctx) {
-          const rand = mulberry32(4109);
-          for (let i = 0; i < 650; i++) {
-            const x = rand() * 96;
-            const y = rand() * 96;
-            const r = 0.5 + rand() * 1.1;
-            const light = rand() > 0.5;
-            sctx.fillStyle = light
-              ? `rgba(255, 252, 244, ${(0.045 + rand() * 0.055).toFixed(3)})`
-              : `rgba(104, 84, 62, ${(0.035 + rand() * 0.05).toFixed(3)})`;
-            sctx.fillRect(x, y, r, r);
-          }
-          if (typeof this.ctx.createPattern === "function") {
-            out.stucco = this.ctx.createPattern(stCanvas, "repeat");
-          }
-        }
-
-        const wvCanvas = document.createElement("canvas");
-        wvCanvas.width = 10;
-        wvCanvas.height = 10;
-        const wctx = wvCanvas.getContext("2d");
-        if (wctx) {
-          wctx.fillStyle = "rgba(255,255,255,0.065)";
-          wctx.fillRect(0, 0, 10, 1);
-          wctx.fillRect(0, 5, 10, 1);
-          wctx.fillStyle = "rgba(15,23,42,0.065)";
-          wctx.fillRect(0, 0, 1, 10);
-          wctx.fillRect(5, 0, 1, 10);
-          if (typeof this.ctx.createPattern === "function") {
-            out.canvasWeave = this.ctx.createPattern(wvCanvas, "repeat");
-          }
-        }
-
-        const clCanvas = document.createElement("canvas");
-        clCanvas.width = 64;
-        clCanvas.height = 64;
-        const cctx = clCanvas.getContext("2d");
-        if (cctx) {
-          const rand = mulberry32(8213);
-          for (let i = 0; i < 260; i++) {
-            const x = rand() * 64;
-            const y = rand() * 64;
-            const light = rand() > 0.48;
-            cctx.fillStyle = light
-              ? `rgba(255, 234, 206, ${(0.03 + rand() * 0.038).toFixed(3)})`
-              : `rgba(74, 30, 18, ${(0.035 + rand() * 0.045).toFixed(3)})`;
-            cctx.fillRect(x, y, 1.1, 1.1);
-          }
-          if (typeof this.ctx.createPattern === "function") {
-            out.clay = this.ctx.createPattern(clCanvas, "repeat");
-          }
-        }
-      } catch (_err) {
-        // Fallback seguro sin DOM offscreen completo
-      }
-      return out;
-    }
-
     _initGardenFoliage() {
       const rand = mulberry32(1947);
       const clusters = [];
@@ -380,6 +314,11 @@
       if (s.lluvia !== undefined) {
         this.target.lluvia = Boolean(s.lluvia);
       }
+      if (typeof s.intensidadLluvia === "number" && Number.isFinite(s.intensidadLluvia)) {
+        this.target.intensidadLluvia = clamp(Math.round(s.intensidadLluvia), 0, 3);
+      } else if (s.lluvia !== undefined) {
+        this.target.intensidadLluvia = s.lluvia ? 3 : 0;
+      }
       if (s.motorMoviendo !== undefined) {
         this.target.motorMoviendo = Boolean(s.motorMoviendo);
       }
@@ -410,9 +349,17 @@
         this.state.progreso = this.target.progreso;
         this.state.luz = this.target.luz;
         this.state.temperatura = this.target.temperatura;
-        this.state.rainIntensity = this.target.lluvia ? 1 : 0;
+        this.state.rainIntensity = this._getTargetRainIntensity();
         this._emitProgressVisual(true);
       }
+    }
+
+    _getTargetRainIntensity() {
+      const lvl = this.target.intensidadLluvia;
+      if (lvl === 3) return 1.0;
+      if (lvl === 2) return 0.56;
+      if (lvl === 1) return 0.22;
+      return this.target.lluvia ? 1.0 : 0.0;
     }
 
     _emitProgressVisual(force = false) {
@@ -557,10 +504,16 @@
       this.lastTime = timestamp;
       this.elapsed += dt;
 
-      this._updateSimulation(dt);
-      this._render();
+      try {
+        this._updateSimulation(dt);
+        this._render();
+      } catch (_err) {
+        // Nunca detener el loop visual por un error transitorio
+      }
 
-      this.rafId = global.requestAnimationFrame(this._onLoop);
+      if (!this.destroyed && !this.paused) {
+        this.rafId = global.requestAnimationFrame(this._onLoop);
+      }
     }
 
     _updateSimulation(dt) {
@@ -584,16 +537,17 @@
       }
       this._emitProgressVisual(false);
 
+      const targetRainInt = this._getTargetRainIntensity();
       this.state.luz = lerp(this.state.luz, this.target.luz, kEnv);
       this.state.temperatura = lerp(this.state.temperatura, this.target.temperatura, kEnv);
-      this.state.rainIntensity = lerp(this.state.rainIntensity, this.target.lluvia ? 1 : 0, kEnv);
+      this.state.rainIntensity = lerp(this.state.rainIntensity, targetRainInt, kEnv);
 
       const hotOrBright =
-        !this.target.lluvia &&
+        targetRainInt < 0.1 &&
         (this.state.luz >= this.target.umbralLuz || this.state.temperatura >= this.target.umbralTemp);
       this.state.sunHeatIntensity = lerp(this.state.sunHeatIntensity, hotOrBright ? 1 : 0, kEnv);
 
-      const cloudSpeedBoost = this.target.lluvia ? 1.15 : 0.42;
+      const cloudSpeedBoost = 0.42 + this.state.rainIntensity * 0.78;
       for (const c of this.clouds) {
         c.x += c.speed * cloudSpeedBoost * dt;
         if (c.x > SCENE_W + 190) c.x = -190;
@@ -607,23 +561,37 @@
       const awningTipY = leadPt.y + 4;
       const awningActive = p > 0.04;
 
-      // 3. Física individual por prenda: mojado progresivo con lluvia descubierta y secado exacto de 10 s
+      // 3. Física individual por prenda: velocidad de mojado proporcional al nivel de lluvia
+      //    (1 gota = gotas muy aisladas; llovizna = mojado suave; lluvia fuerte = empapado rápido)
+      //    y secado lineal exacto de 10 segundos al cubrirse o cesar la lluvia.
+      const rainInt = this.state.rainIntensity;
+      const activeDropLimit =
+        rainInt <= 0.02
+          ? 0
+          : rainInt < 0.34
+            ? 12   // 1 gota / apenas va a llover: gotas muy espaciadas
+            : rainInt < 0.75
+              ? 62 // Llovizna: fina y constante
+              : DROP_COUNT; // Lluvia fuerte: aguacero completo
+
       for (const g of this.garments) {
         const cover = awningActive
           ? clamp((awningTipX - (g.cx - g.w * 0.35)) / (g.w * 0.7), 0, 1)
           : 0;
         g.covered = cover > 0.65;
-        const exposedRain = this.state.rainIntensity * (1 - cover);
+        const exposedRain = rainInt * (1 - cover);
 
-        if (exposedRain > 0.05) {
-          // Mojado progresivo (~6s de lluvia continua hasta saturarse completa)
-          g.wetness = clamp(g.wetness + 0.165 * exposedRain * dt, 0, 1);
+        if (exposedRain > 0.04) {
+          // 1 gota: apenas salpica levemente (tope ~0.35); llovizna/fuerte: moja hasta 1.0
+          const maxWetTarget = rainInt < 0.34 ? 0.38 : 1.0;
+          const wetRate = rainInt < 0.34 ? 0.032 : (rainInt < 0.75 ? 0.09 : 0.175);
+          if (g.wetness < maxWetTarget) {
+            g.wetness = clamp(g.wetness + wetRate * (1 - cover) * dt, 0, maxWetTarget);
+          }
         } else if (g.wetness > 0) {
-          // Secado lineal exacto de 10.0 segundos (1.0 -> 0.55 retrocede humedad general, 0.55 -> 0 se evaporan las gotas)
           g.wetness = Math.max(0, g.wetness - dt / DRY_TIME_SEG);
         }
 
-        // Goteo realista desde el borde inferior de prendas muy mojadas (incluso mientras se secan bajo el toldo)
         if (g.wetness > 0.32 && this.garmentDrips.length < 18 && Math.random() < dt * g.wetness * 2.4) {
           this.garmentDrips.push({
             x: g.cx + (Math.random() - 0.5) * g.w * 0.55,
@@ -634,25 +602,26 @@
         }
       }
 
-      // 4. Física de gotas de lluvia (colisión con lona Y con prendas descubiertas)
-      if (this.state.rainIntensity > 0.02) {
-        for (const d of this.drops) {
+      // 4. Física de gotas de lluvia (cantidad y velocidad según escenario: 1 gota / llovizna / fuerte)
+      if (activeDropLimit > 0) {
+        const speedScale = rainInt < 0.34 ? 0.62 : (rainInt < 0.75 ? 0.78 : 1.0);
+        for (let idx = 0; idx < activeDropLimit; idx++) {
+          const d = this.drops[idx];
           const prevY = d.y;
-          d.x += d.vx * dt;
-          d.y += d.vy * dt;
+          d.x += d.vx * speedScale * dt;
+          d.y += d.vy * speedScale * dt;
 
           let hit = false;
           if (awningActive && d.x >= RAIL_START_X && d.x <= awningTipX + 2) {
             const u = clamp((d.x - RAIL_START_X) / Math.max(1, awningTipX - RAIL_START_X), 0, 1);
             const roofY = lerp(RAIL_START_Y + 4, awningTipY, u);
             if (prevY <= roofY + 8 && d.y >= roofY) {
-              this._spawnAwningSplash(d.x, roofY, false);
+              this._spawnAwningSplash(d.x, roofY, rainInt < 0.6);
               this._resetDrop(d, false);
               hit = true;
             }
           }
 
-          // Impacto real de gotas sobre ropa descubierta
           if (!hit && d.y >= LINE_START.y && d.y <= LINE_START.y + 105) {
             for (const g of this.garments) {
               if (
@@ -687,7 +656,9 @@
           if (d.x > SCENE_W + 85) d.x = -35;
         }
 
-        if (awningActive && p > 0.2 && this.edgeDrips.length < 22 && Math.random() < dt * 14) {
+        // Escurrimiento desde el borde del toldo proporcional a la intensidad de lluvia
+        const dripRate = rainInt < 0.34 ? 1.2 : (rainInt < 0.75 ? 6.0 : 15.0);
+        if (awningActive && p > 0.2 && this.edgeDrips.length < 22 && Math.random() < dt * dripRate) {
           this.edgeDrips.push({
             x: awningTipX - 2 - Math.random() * 10,
             y: awningTipY + 18,
@@ -1029,13 +1000,6 @@
       ctx.fillStyle = wallGrad;
       ctx.fillRect(245, 322, bounds.x + bounds.w - 245, HORIZON_Y - 322);
 
-      if (this.textures.stucco) {
-        ctx.save();
-        ctx.fillStyle = this.textures.stucco;
-        ctx.fillRect(245, 322, bounds.x + bounds.w - 245, HORIZON_Y - 322);
-        ctx.restore();
-      }
-
       const capGrad = ctx.createLinearGradient(0, 315, 0, 324);
       capGrad.addColorStop(0, rgb(lerpColor([216, 196, 170], [148, 142, 136], rainDark)));
       capGrad.addColorStop(1, rgb(lerpColor([184, 162, 138], [122, 116, 112], rainDark)));
@@ -1132,11 +1096,6 @@
       }
       ctx.fill();
 
-      if (this.textures.clay) {
-        ctx.fillStyle = this.textures.clay;
-        ctx.fillRect(bounds.x, HORIZON_Y, bounds.w, bounds.y + bounds.h - HORIZON_Y);
-      }
-
       ctx.strokeStyle = `rgba(92, 48, 34, ${(0.36 + wetFloor * 0.22).toFixed(3)})`;
       ctx.lineWidth = 1.15;
       ctx.beginPath();
@@ -1191,13 +1150,6 @@
       wallGrad.addColorStop(1, rgb(lerpColor([222, 208, 184], [164, 159, 152], rainDark)));
       ctx.fillStyle = wallGrad;
       ctx.fillRect(leftX, 96, wallSpan, 298);
-
-      if (this.textures.stucco) {
-        ctx.save();
-        ctx.fillStyle = this.textures.stucco;
-        ctx.fillRect(leftX, 96, wallSpan, 258);
-        ctx.restore();
-      }
 
       ctx.fillStyle = rgb(lerpColor([206, 190, 166], [150, 145, 138], rainDark));
       ctx.fillRect(244, 96, WALL_RIGHT_X - 244, 298);
@@ -2137,11 +2089,6 @@
         ctx.fillRect(xFront - stripeW, canopyTopY - 2, stripeW, canopyBaseY + pleatDrop + 10);
       }
 
-      if (this.textures.canvasWeave) {
-        ctx.fillStyle = this.textures.canvasWeave;
-        ctx.fillRect(startX - 2, canopyTopY - 2, span + 6, canopyBaseY + pleatDrop + 8);
-      }
-
       const vShade = ctx.createLinearGradient(0, canopyTopY, 0, canopyBaseY + pleatDrop);
       vShade.addColorStop(0, "rgba(255, 252, 245, 0.24)");
       vShade.addColorStop(0.5, "rgba(15, 23, 42, 0.03)");
@@ -2241,32 +2188,44 @@
         return;
       }
 
-      // Lluvia agrupada en 2 solo draw calls (capa cercana + capa lejana)
+      // Lluvia agrupada en 2 draw calls, adaptada al nivel real (1 gota / llovizna / lluvia fuerte)
       if (rain > 0.02) {
+        const activeCount =
+          rain < 0.34 ? 12 : (rain < 0.75 ? 62 : DROP_COUNT);
+        const lenScale = rain < 0.34 ? 0.55 : (rain < 0.75 ? 0.76 : 1.0);
+        const nearW = rain < 0.34 ? 1.55 : (rain < 0.75 ? 1.0 : 1.45);
+        const nearAlpha = rain < 0.34 ? 0.62 : (rain < 0.75 ? 0.48 : 0.62);
+
         ctx.save();
         ctx.lineCap = "round";
 
-        ctx.lineWidth = 1.4;
-        ctx.strokeStyle = `rgba(218, 238, 255, ${(0.56 * rain).toFixed(3)})`;
+        ctx.lineWidth = nearW;
+        ctx.strokeStyle = `rgba(218, 238, 255, ${nearAlpha.toFixed(3)})`;
         ctx.beginPath();
-        for (const d of this.drops) {
-          if (d.depth <= 0.8) continue;
+        for (let i = 0; i < activeCount; i++) {
+          const d = this.drops[i];
+          if (d.depth <= 0.8 && rain >= 0.34) continue;
           const speedMag = Math.hypot(d.vx, d.vy);
-          ctx.moveTo(d.x - (d.vx / speedMag) * d.len, d.y - (d.vy / speedMag) * d.len);
+          const l = d.len * lenScale;
+          ctx.moveTo(d.x - (d.vx / speedMag) * l, d.y - (d.vy / speedMag) * l);
           ctx.lineTo(d.x, d.y);
         }
         ctx.stroke();
 
-        ctx.lineWidth = 0.95;
-        ctx.strokeStyle = `rgba(204, 228, 248, ${(0.34 * rain).toFixed(3)})`;
-        ctx.beginPath();
-        for (const d of this.drops) {
-          if (d.depth > 0.8) continue;
-          const speedMag = Math.hypot(d.vx, d.vy);
-          ctx.moveTo(d.x - (d.vx / speedMag) * d.len, d.y - (d.vy / speedMag) * d.len);
-          ctx.lineTo(d.x, d.y);
+        if (rain >= 0.34) {
+          ctx.lineWidth = rain < 0.75 ? 0.75 : 0.95;
+          ctx.strokeStyle = `rgba(204, 228, 248, ${(rain < 0.75 ? 0.28 : 0.36).toFixed(3)})`;
+          ctx.beginPath();
+          for (let i = 0; i < activeCount; i++) {
+            const d = this.drops[i];
+            if (d.depth > 0.8) continue;
+            const speedMag = Math.hypot(d.vx, d.vy);
+            const l = d.len * lenScale;
+            ctx.moveTo(d.x - (d.vx / speedMag) * l, d.y - (d.vy / speedMag) * l);
+            ctx.lineTo(d.x, d.y);
+          }
+          ctx.stroke();
         }
-        ctx.stroke();
         ctx.restore();
       }
 
