@@ -1,25 +1,28 @@
 /* ==========================================================================
-   Control de Toldo — Adaptado a API-REST nativa del ESP32 (/api/estado y /api/config)
+   Control de Toldo — Servidor Web ESP32 (LittleFS)
+   Compatible 100% con Toldo.ino (GET /api/estado y POST /api/config)
    ========================================================================== */
 
 let estadoActual = null;
 let reportesActuales = null;
 let primeraCarga = true;
 let tabActiva = "panel";
-let periodoActivo = "hoy";
 let vistaTabla = "eventos";
-let sliderBloqueado = false;
+let filtroEventos = "TODOS";
+let filtroMuestras = "TODAS";
 let chartHoverPoints = [];
 let escenaToldo = null;
+let printReportDirty = true;
 
-// Bitácora local en memoria para que la pestaña Reportes funcione 100% en el ESP32
+// Bitácora inteligente en memoria de la sesión en vivo del ESP32
 const historialSesion = {
   inicioMs: Date.now(),
   muestras: [],
   eventos: [],
   ultimoEstadoToldo: null,
   ultimaLluvia: null,
-  ultimosUmbrales: null,
+  ultimoModo: null,
+  ultimaMuestraClima: null,
   extCount: 0,
   retCount: 0,
   lluviaCount: 0,
@@ -78,7 +81,15 @@ function describirTemperatura(t) {
 
 function ahoraTexto() {
   const d = new Date();
-  return d.toLocaleDateString("es-MX") + " " + d.toLocaleTimeString("es-MX", { hour12: false });
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function calcularIntensidadLluvia(lluviaRaw, umbralLluvia) {
+  if (lluviaRaw >= umbralLluvia) return 0;
+  if (lluviaRaw <= 1500) return 3; // Lluvia fuerte
+  if (lluviaRaw <= 2800) return 2; // Llovizna
+  return 1; // 1 gota
 }
 
 // ---------------- ADAPTADOR JSON DEL ESP32 AL MODELO DE LA INTERFAZ ----------------
@@ -95,18 +106,17 @@ function adaptarRespuestaESP32(raw) {
   const uLuz = Number(c.umbral_luz ?? 2000);
   const uLluvia = Number(c.umbral_lluvia ?? 2500);
   const uHum = Number(c.umbral_humedad ?? 60.0);
-  const durRecorrido = Number(c.duracion_recorrido ?? 3000);
+  const durRecorrido = Number(c.duracion_recorrido ?? 2000);
 
-  // En el ESP32: menor valor analógico en YL-83 significa agua detectada
   const hayLluvia = lluviaRaw < uLluvia;
+  const intensidadLluvia = calcularIntensidadLluvia(lluviaRaw, uLluvia);
 
-  // Mapear estados del ESP32 (ABIERTO/ABRIENDO/CERRADO/CERRANDO)
-  // Nota: En la maqueta física, "ABIERTO" = lona retraída/abierta al sol; "CERRADO" = lona extendida protegiendo
+  // En la maqueta física (Toldo.ino):
+  // ABIERTO = toldo retraído dejando entrar sol; CERRADO = toldo extendido protegiendo
   const estadoRaw = String(a.estado_toldo || "CERRADO").toUpperCase();
   const motivoRaw = String(a.motivo || "OSCURIDAD").toUpperCase();
   const modoRaw = String(a.modo || "AUTO").toUpperCase();
 
-  // En la escena visual: "EXTENDIDO" muestra la lona desplegada sobre el tendedero
   const esExtendidaVisual = (estadoRaw === "CERRADO" || estadoRaw === "CERRANDO");
   const moviendo = (estadoRaw === "ABRIENDO" || estadoRaw === "CERRANDO");
 
@@ -120,7 +130,7 @@ function adaptarRespuestaESP32(raw) {
   let motivoTexto = "Sistema en monitoreo";
   if (motivoRaw === "LLUVIA_HUMEDAD") motivoTexto = "Protección activa por lluvia o humedad alta";
   else if (motivoRaw === "LUZ") motivoTexto = "Iluminación solar detectada";
-  else if (motivoRaw === "OSCURIDAD") motivoTexto = "Nivel de luz bajo / reposo";
+  else if (motivoRaw === "OSCURIDAD") motivoTexto = "Nivel de luz bajo / toldo en resguardo";
   else if (motivoRaw === "MANUAL") motivoTexto = "Accionado manualmente por el usuario";
 
   return {
@@ -133,20 +143,22 @@ function adaptarRespuestaESP32(raw) {
       temperatura: temp,
       humedad: hum,
       lluvia: hayLluvia,
-      lluvia_raw: lluviaRaw
+      lluvia_raw: lluviaRaw,
+      intensidad_lluvia: intensidadLluvia
     },
     actuadores: {
       toldo: esExtendidaVisual ? "EXTENDIDO" : "EN_REPOSO",
       estado_raw: estadoRaw,
       motor_moviendo: moviendo,
       direccion_motor: estadoRaw === "CERRANDO" ? "EXTENDIENDO" : (estadoRaw === "ABRIENDO" ? "RECOGIENDO" : "DETENIDO"),
-      progreso_toldo: esExtendidaVisual ? 100 : 0
+      progreso_toldo: esExtendidaVisual ? 100 : 0,
+      velocidad_motor: 50
     },
     config: {
       umbral_luz: uLuz,
       umbral_lluvia: uLluvia,
       umbral_humedad: uHum,
-      umbral_temp: durRecorrido
+      duracion_recorrido: durRecorrido
     }
   };
 }
@@ -160,14 +172,17 @@ function registrarTelemetriaLocal(data) {
   historialSesion.conteoNodos[data.nodo] = (historialSesion.conteoNodos[data.nodo] || 0) + 1;
   if (toldo === "EXTENDIDO") historialSesion.muestrasCubierto++;
 
+  let motivoCambio = "";
+
   if (historialSesion.ultimoEstadoToldo !== null && historialSesion.ultimoEstadoToldo !== toldo) {
     if (toldo === "EXTENDIDO") historialSesion.extCount++;
     else historialSesion.retCount++;
 
+    motivoCambio = toldo === "EXTENDIDO" ? "Toldo extendido" : "Toldo recogido";
     historialSesion.eventos.push({
       timestamp: ts,
       tipo: "TOLDO",
-      titulo: toldo === "EXTENDIDO" ? "Toldo extendido" : "Toldo recogido",
+      titulo: motivoCambio,
       detalle: data.motivo,
       toldo,
       modo
@@ -175,35 +190,95 @@ function registrarTelemetriaLocal(data) {
   }
   historialSesion.ultimoEstadoToldo = toldo;
 
-  if (historialSesion.ultimaLluvia !== null && !historialSesion.ultimaLluvia && lluvia) {
-    historialSesion.lluviaCount++;
+  if (historialSesion.ultimaLluvia !== null && historialSesion.ultimaLluvia !== lluvia) {
+    if (lluvia) {
+      historialSesion.lluviaCount++;
+      motivoCambio = motivoCambio || "Lluvia detectada";
+      historialSesion.eventos.push({
+        timestamp: ts,
+        tipo: "LLUVIA",
+        titulo: "Lluvia detectada",
+        detalle: `Sensor YL-83 en ${data.sensores.lluvia_raw} (umbral < ${data.config.umbral_lluvia})`,
+        toldo,
+        modo
+      });
+    } else {
+      motivoCambio = motivoCambio || "Lluvia finalizada";
+      historialSesion.eventos.push({
+        timestamp: ts,
+        tipo: "LLUVIA",
+        titulo: "Lluvia finalizada",
+        detalle: `Sensor YL-83 seco (${data.sensores.lluvia_raw})`,
+        toldo,
+        modo
+      });
+    }
+  }
+  historialSesion.ultimaLluvia = lluvia;
+
+  if (historialSesion.ultimoModo !== null && historialSesion.ultimoModo !== modo) {
     historialSesion.eventos.push({
       timestamp: ts,
-      tipo: "LLUVIA",
-      titulo: "Lluvia detectada",
-      detalle: `Sensor YL-83 en ${data.sensores.lluvia_raw} (umbral < ${data.config.umbral_lluvia})`,
+      tipo: "CONTROL",
+      titulo: modo === "AUTO" ? "Modo automático activado" : "Control manual activado",
+      detalle: data.motivo,
+      toldo,
+      modo
+    });
+    motivoCambio = motivoCambio || (modo === "AUTO" ? "Cambio a modo automático" : "Cambio a modo manual");
+  }
+  historialSesion.ultimoModo = modo;
+
+  // Cambio significativo de clima o lectura periódica cada 15s para gráficas suaves
+  const ult = historialSesion.ultimaMuestraClima;
+  const ahoraMs = Date.now();
+  const deltaTemp = ult ? Math.abs(data.sensores.temperatura - ult.temperatura) : 99;
+  const deltaLuz = ult ? Math.abs(data.sensores.luz - ult.luz) : 9999;
+  const deltaHum = ult ? Math.abs(data.sensores.humedad - ult.humedad) : 99;
+  const cambioClima = ult && (deltaTemp >= 1.0 || deltaLuz >= 250 || deltaHum >= 5.0);
+
+  if (cambioClima && !motivoCambio) {
+    const diffs = [];
+    if (deltaTemp >= 1.0) diffs.push(`temp ${(data.sensores.temperatura - ult.temperatura) >= 0 ? "+" : ""}${(data.sensores.temperatura - ult.temperatura).toFixed(1)} °C`);
+    if (deltaLuz >= 250) diffs.push(`luz ${(data.sensores.luz - ult.luz) >= 0 ? "+" : ""}${Math.round(data.sensores.luz - ult.luz)}`);
+    if (deltaHum >= 5.0) diffs.push(`humedad ${(data.sensores.humedad - ult.humedad) >= 0 ? "+" : ""}${Math.round(data.sensores.humedad - ult.humedad)}%`);
+    motivoCambio = `Cambio significativo: ${diffs.join(", ")}`;
+    historialSesion.eventos.push({
+      timestamp: ts,
+      tipo: "CLIMA",
+      titulo: "Cambio significativo del clima",
+      detalle: `Variación medida en sensores ESP32 (${diffs.join(", ")})`,
       toldo,
       modo
     });
   }
-  historialSesion.ultimaLluvia = lluvia;
 
-  // Guardar muestra cada ~5 segundos para gráficas
-  const ultima = historialSesion.muestras[historialSesion.muestras.length - 1];
-  if (!ultima || (Date.now() - ultima._ms) >= 5000) {
-    historialSesion.muestras.push({
-      _ms: Date.now(),
+  const tocaControl = !ult || (ahoraMs - ult._ms) >= 15000;
+  if (motivoCambio || tocaControl) {
+    const muestra = {
+      _ms: ahoraMs,
       timestamp: ts,
-      motivo_registro: data.motivo,
+      motivo_registro: motivoCambio || "Lectura de control periódica",
       temperatura: data.sensores.temperatura,
       humedad: data.sensores.humedad,
       luz: data.sensores.luz,
       lluvia,
       toldo,
       modo
-    });
-    if (historialSesion.muestras.length > 120) historialSesion.muestras.shift();
+    };
+    historialSesion.muestras.push(muestra);
+    historialSesion.ultimaMuestraClima = muestra;
+    if (historialSesion.muestras.length > 160) historialSesion.muestras.shift();
+    printReportDirty = true;
   }
+}
+
+function sincronizarProgresoVisual(pctVisual) {
+  const pctRedondeado = Math.round(Math.max(0, Math.min(100, pctVisual)));
+  const elPct = getEl("status-pct");
+  const elFill = getEl("stage-progress-fill");
+  if (elPct) elPct.textContent = `${pctRedondeado}%`;
+  if (elFill) elFill.style.width = `${pctVisual.toFixed(1)}%`;
 }
 
 // ---------------- ACTUALIZAR INTERFAZ PRINCIPAL ----------------
@@ -219,6 +294,7 @@ function actualizarUI(data) {
   const temp = sensores.temperatura;
   const hum = sensores.humedad;
   const lluvia = sensores.lluvia;
+  const intensidadLluvia = sensores.intensidad_lluvia;
   const uLuz = config.umbral_luz;
   const uHum = config.umbral_humedad;
   const uLluvia = config.umbral_lluvia;
@@ -226,7 +302,6 @@ function actualizarUI(data) {
   const moviendo = actuadores.motor_moviendo;
   const progreso = actuadores.progreso_toldo;
 
-  // 1. Alimentar escena Canvas 60fps
   if (escenaToldo) {
     escenaToldo.setEstado({
       progreso,
@@ -235,19 +310,21 @@ function actualizarUI(data) {
       umbralLuz: uLuz,
       umbralTemp: 30,
       lluvia,
+      intensidadLluvia,
       motorMoviendo: moviendo,
       direccionMotor: actuadores.direccion_motor,
+      velocidadMotor: actuadores.velocidad_motor,
       nodo: data.nodo,
     });
+  } else {
+    sincronizarProgresoVisual(progreso);
   }
 
-  // 2. Estado de conexión
   const connInd = getEl("conn-indicator");
   const connText = getEl("conn-text");
   if (connInd) connInd.classList.remove("offline");
   if (connText) connText.textContent = "ESP32 conectado";
 
-  // 3. Franja de estado bajo el patio
   const dotColor = data.nodo === "PROTECCION_LLUVIA"
     ? "#24578a"
     : (data.nodo === "CONFORT_SOLAR" ? "#b43a2f" : "#246b47");
@@ -258,11 +335,11 @@ function actualizarUI(data) {
       ? "Extendiendo el toldo..."
       : "Recogiendo el toldo...";
   } else if (extendido && lluvia) {
-    headline = "Toldo extendido: protegiendo el área de la lluvia";
+    headline = "Toldo extendido: protegiendo la ropa de la lluvia";
   } else if (extendido) {
-    headline = "Toldo extendido (lona desplegada)";
+    headline = "Toldo extendido: cubriendo la ropa";
   } else {
-    headline = "Toldo abierto / recogido al aire libre";
+    headline = "Toldo recogido: la ropa está al aire libre";
   }
 
   getEl("status-headline").textContent = headline;
@@ -273,16 +350,14 @@ function actualizarUI(data) {
   badgeModo.textContent = data.modo_automatico ? "Automático" : "Manual";
   badgeModo.classList.toggle("manual", !data.modo_automatico);
 
-  getEl("status-pct").textContent = `${progreso}%`;
-  getEl("stage-progress-fill").style.width = `${progreso}%`;
-
-  // 4. Botones de control
   const esAuto = data.modo_automatico;
   getEl("btn-extender").classList.toggle("is-active", !esAuto && extendido);
   getEl("btn-retraer").classList.toggle("is-active", !esAuto && !extendido);
   getEl("btn-auto").classList.toggle("is-active", esAuto);
 
-  // 5. Panel Clima actual
+  const manualNotice = getEl("manual-rules-notice");
+  if (manualNotice) manualNotice.classList.toggle("hidden", esAuto);
+
   getEl("val-temp").textContent = `${temp.toFixed(1)} °C`;
   getEl("bar-temp").style.width = `${Math.min(100, Math.max(0, (temp / 50) * 100))}%`;
   getEl("mark-temp").style.left = "60%";
@@ -296,7 +371,12 @@ function actualizarUI(data) {
   getEl("mark-hum").style.left = `${Math.min(100, Math.max(0, uHum))}%`;
 
   const elLluvia = getEl("val-lluvia");
-  elLluvia.textContent = lluvia ? `Lloviendo (${sensores.lluvia_raw})` : `Sin lluvia (${sensores.lluvia_raw})`;
+  if (lluvia) {
+    const etiqueta = intensidadLluvia === 1 ? "1 gota" : (intensidadLluvia === 2 ? "Llovizna" : "Lluvia fuerte");
+    elLluvia.textContent = `${etiqueta} (${sensores.lluvia_raw})`;
+  } else {
+    elLluvia.textContent = `Sin lluvia (${sensores.lluvia_raw})`;
+  }
   elLluvia.classList.toggle("wet", lluvia);
   getEl("card-sensores").classList.toggle("alerta-lluvia", lluvia);
 
@@ -317,9 +397,8 @@ function actualizarUI(data) {
     ? (actuadores.direccion_motor === "EXTENDIENDO" ? "Extendiendo" : "Recogiendo")
     : "Detenido";
 
-  // 6. Inputs de umbrales en primera carga
   if (primeraCarga) {
-    getEl("in-temp").value = config.umbral_temp;
+    getEl("in-duracion").value = config.duracion_recorrido;
     getEl("in-luz").value = uLuz;
     getEl("in-hum").value = uHum;
     getEl("in-lluvia").value = uLluvia;
@@ -344,7 +423,6 @@ async function consultarEstado() {
 }
 
 async function enviarControl(accion) {
-  // Mapeo exacto a los comandos que acepta tu ESP32 ("ABRIR", "CERRAR", "AUTO")
   let comandoESP32 = "AUTO";
   if (accion === "EXTENDER") comandoESP32 = "CERRAR";
   else if (accion === "RETRAER") comandoESP32 = "ABRIR";
@@ -371,7 +449,7 @@ async function enviarControl(accion) {
 }
 
 async function guardarConfig() {
-  const duracion = parseInt(getEl("in-temp").value, 10);
+  const duracion = parseInt(getEl("in-duracion").value, 10);
   const luz = parseInt(getEl("in-luz").value, 10);
   const hum = parseFloat(getEl("in-hum").value);
   const lluvia = parseInt(getEl("in-lluvia").value, 10);
@@ -409,13 +487,15 @@ async function guardarConfig() {
     historialSesion.eventos.push({
       timestamp: ahoraTexto(),
       tipo: "CONFIG",
-      titulo: "Umbrales actualizados",
-      detalle: `Luz >= ${luz}, Lluvia < ${lluvia}, Hum >= ${hum}%, Motor ${duracion}ms`,
+      titulo: "Umbrales actualizados en ESP32",
+      detalle: `Luz >= ${luz}, Lluvia < ${lluvia}, Hum >= ${hum}%, Motor ${duracion} ms`,
       toldo: estadoActual?.actuadores?.toldo || "EN_REPOSO",
       modo: estadoActual?.modo_automatico ? "AUTO" : "MANUAL"
     });
+    printReportDirty = true;
 
     await consultarEstado();
+    if (tabActiva === "reportes") cargarReportes(false);
     showToast("Parámetros guardados en el ESP32");
   } catch {
     showToast("No se pudieron guardar los ajustes en el ESP32", true);
@@ -427,17 +507,16 @@ function construirDatosReportes() {
   const muestras = historialSesion.muestras;
   const total = muestras.length;
   const minTot = Math.max(0.1, (Date.now() - historialSesion.inicioMs) / 60000);
-  const pctExt = total ? (historialSesion.muestrasCubierto / total) * 100 : 0;
+  const sumNodos =
+    historialSesion.conteoNodos.SISTEMA_ESTABLE +
+    historialSesion.conteoNodos.CONFORT_SOLAR +
+    historialSesion.conteoNodos.PROTECCION_LLUVIA;
+  const pctExt = sumNodos ? (historialSesion.muestrasCubierto / sumNodos) * 100 : 0;
   const minCub = minTot * (pctExt / 100);
 
   const temps = muestras.map((m) => m.temperatura);
   const hums = muestras.map((m) => m.humedad);
   const avg = (arr) => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
-
-  const sumNodos =
-    historialSesion.conteoNodos.SISTEMA_ESTABLE +
-    historialSesion.conteoNodos.CONFORT_SOLAR +
-    historialSesion.conteoNodos.PROTECCION_LLUVIA;
 
   const distPct = sumNodos ? {
     SISTEMA_ESTABLE: (historialSesion.conteoNodos.SISTEMA_ESTABLE / sumNodos) * 100,
@@ -448,7 +527,6 @@ function construirDatosReportes() {
   return {
     resumen: {
       periodo_label: "Sesión en vivo (ESP32)",
-      periodo_corto: "en sesión",
       total_muestras: total,
       tiempo_total_min: minTot,
       tiempo_cubierto_min: minCub,
@@ -475,6 +553,33 @@ function cargarReportes(notificar = false) {
   if (notificar) showToast("Reportes actualizados");
 }
 
+function actualizarContadoresFiltros(eventos, muestras) {
+  const conteosEv = { TODOS: eventos.length, TOLDO: 0, LLUVIA: 0, CLIMA: 0, CONTROL: 0, CONFIG: 0 };
+  for (const ev of eventos) {
+    if (Object.prototype.hasOwnProperty.call(conteosEv, ev.tipo)) {
+      conteosEv[ev.tipo] += 1;
+    }
+  }
+  for (const [clave, total] of Object.entries(conteosEv)) {
+    const badge = getEl(`cnt-ev-${clave}`);
+    if (badge) badge.textContent = String(total);
+  }
+
+  let conLluvia = 0;
+  let extendido = 0;
+  let soloCambios = 0;
+  for (const m of muestras) {
+    if (m.lluvia) conLluvia += 1;
+    if (m.toldo === "EXTENDIDO") extendido += 1;
+    if (!String(m.motivo_registro || "").toLowerCase().includes("control periódica")) soloCambios += 1;
+  }
+  const mapaM = { TODAS: muestras.length, LLUVIA: conLluvia, EXTENDIDO: extendido, CAMBIOS: soloCambios };
+  for (const [clave, total] of Object.entries(mapaM)) {
+    const badge = getEl(`cnt-m-${clave}`);
+    if (badge) badge.textContent = String(total);
+  }
+}
+
 function renderizarReportes(data) {
   const r = data.resumen;
   const muestras = data.muestras;
@@ -484,14 +589,10 @@ function renderizarReportes(data) {
   const tTot = r.tiempo_total_min.toFixed(1);
 
   getEl("rep-period-subtitle").textContent =
-    `Sesión actual — ${r.total_muestras} lecturas en vivo (${tTot} min monitoreados).`;
+    `Sesión en vivo — ${r.total_muestras} lecturas relevantes (${tTot} min monitoreados).`;
 
   const elSaved = getEl("policy-saved");
   if (elSaved) elSaved.textContent = `${eventos.length} sucesos registrados`;
-
-  document.querySelectorAll("[data-period-text]").forEach((el) => {
-    el.textContent = r.periodo_corto;
-  });
 
   getEl("kpi-pct-ext").textContent = `${r.porcentaje_extendido.toFixed(0)}%`;
   getEl("kpi-tiempo-desc").textContent = `Cubrió el área ${tCub} min de ${tTot} min monitoreados.`;
@@ -509,11 +610,10 @@ function renderizarReportes(data) {
     ? `Mínima ${r.temp_min.toFixed(1)} °C · Máxima ${r.temp_max.toFixed(1)} °C.`
     : `Sin lecturas aún.`;
 
+  actualizarContadoresFiltros(eventos, muestras);
   renderizarTablaEventos(eventos);
   renderizarTablaMuestras(muestras);
   dibujarGraficaSeries(muestras);
-  dibujarGraficaDonut(r.distribucion_nodo_pct, true, r.total_muestras);
-  renderizarReporteImpresion(data);
 }
 
 function renderizarReporteImpresion(data) {
@@ -533,14 +633,14 @@ function renderizarReporteImpresion(data) {
   setTxt("pr-kpi-movs", String(r.activaciones_extender + r.activaciones_retraer));
   setTxt("pr-kpi-movs-note", `${r.activaciones_extender} extendido · ${r.activaciones_retraer} recogido`);
   setTxt("pr-kpi-climate", r.total_muestras ? `${r.temp_promedio.toFixed(1)} °C` : "-- °C");
-  setTxt("pr-kpi-climate-note", r.total_muestras ? `Humedad ${r.humedad_promedio.toFixed(0)}%` : "Sin mediciones");
+  setTxt("pr-kpi-climate-note", r.total_muestras ? `Humedad promedio: ${r.humedad_promedio.toFixed(0)}%` : "Sin mediciones");
 
   const ul = getEl("print-summary-bullets");
   if (ul) {
     ul.innerHTML = `
       <li><strong>Protección:</strong> el toldo cubrió el área durante <strong>${r.tiempo_cubierto_min.toFixed(1)} minutos</strong> (${r.porcentaje_extendido.toFixed(0)}%).</li>
-      <li><strong>Lluvia:</strong> se detectaron <strong>${r.alertas_lluvia} eventos de lluvia</strong> en la sesión.</li>
-      <li><strong>Ambiente:</strong> clima ${describirTemperatura(r.temp_promedio)}, temperatura promedio de <strong>${r.temp_promedio.toFixed(1)} °C</strong>.</li>
+      <li><strong>Lluvia:</strong> se detectaron <strong>${r.alertas_lluvia} episodios de lluvia</strong> en la sesión.</li>
+      <li><strong>Ambiente:</strong> clima ${describirTemperatura(r.temp_promedio)}, temperatura promedio de <strong>${r.temp_promedio.toFixed(1)} °C</strong> y humedad de <strong>${r.humedad_promedio.toFixed(0)}%</strong>.</li>
     `;
   }
 
@@ -548,9 +648,9 @@ function renderizarReporteImpresion(data) {
   const climateBody = getEl("print-climate-tbody");
   if (climateBody) {
     const rows = [
-      { dot: "pr-dot-green", barColor: "#246b47", label: "Clima tranquilo (foco verde)", pct: distPct.SISTEMA_ESTABLE, meaning: "Sin lluvia ni calor excesivo." },
-      { dot: "pr-dot-red", barColor: "#b43a2f", label: "Sol o calor fuerte (foco rojo)", pct: distPct.CONFORT_SOLAR, meaning: "Iluminación solar por encima del umbral." },
-      { dot: "pr-dot-blue", barColor: "#24578a", label: "Lluvia o humedad alta (foco azul)", pct: distPct.PROTECCION_LLUVIA, meaning: "Cierre preventivo activo." }
+      { dot: "pr-dot-green", barColor: "#246b47", label: "Clima tranquilo (foco verde)", pct: distPct.SISTEMA_ESTABLE, meaning: "Sin lluvia ni humedad alta." },
+      { dot: "pr-dot-red", barColor: "#b43a2f", label: "Sol o luz intensa (foco rojo)", pct: distPct.CONFORT_SOLAR, meaning: "Iluminación solar por encima del umbral." },
+      { dot: "pr-dot-blue", barColor: "#24578a", label: "Lluvia o humedad alta (foco azul)", pct: distPct.PROTECCION_LLUVIA, meaning: "Protección preventiva activa." }
     ];
     climateBody.innerHTML = rows.map((row) => `
       <tr>
@@ -561,7 +661,7 @@ function renderizarReporteImpresion(data) {
     `).join("");
   }
 
-  setTxt("print-rules-text", `Umbral luz: ${cfg.umbral_luz ?? 2000} | Umbral lluvia: < ${cfg.umbral_lluvia ?? 2500} | Umbral humedad: ${cfg.umbral_humedad ?? 60}% | Motor: ${cfg.umbral_temp ?? 3000} ms.`);
+  setTxt("print-rules-text", `Umbral luz: ${cfg.umbral_luz ?? 2000} · Umbral lluvia: < ${cfg.umbral_lluvia ?? 2500} · Umbral humedad: ${cfg.umbral_humedad ?? 60}% · Recorrido motor: ${cfg.duracion_recorrido ?? 2000} ms.`);
 
   const prEventsTbody = getEl("print-events-tbody");
   if (prEventsTbody) {
@@ -573,7 +673,7 @@ function renderizarReporteImpresion(data) {
       modo: m.modo
     }));
     prEventsTbody.innerHTML = lista.length
-      ? [...lista].reverse().slice(0, 30).map((ev) => `
+      ? [...lista].reverse().slice(0, 25).map((ev) => `
           <tr>
             <td>${escapeHtml(ev.timestamp)}</td>
             <td><strong>${escapeHtml(ev.titulo)}</strong></td>
@@ -583,20 +683,32 @@ function renderizarReporteImpresion(data) {
         `).join("")
       : '<tr><td colspan="4">No hay eventos registrados aún.</td></tr>';
   }
+  printReportDirty = false;
 }
 
 function renderizarTablaEventos(eventos) {
   const tbody = getEl("tbody-eventos");
-  if (!eventos.length) {
-    tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">No hay sucesos registrados en esta sesión.</td></tr>';
+  if (!tbody) return;
+  const filtrados = filtroEventos === "TODOS"
+    ? eventos
+    : eventos.filter((ev) => ev.tipo === filtroEventos);
+
+  if (!filtrados.length) {
+    const msg = eventos.length
+      ? "No hay sucesos de esta categoría en la sesión."
+      : "No hay sucesos registrados en esta sesión.";
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">${msg}</td></tr>`;
     return;
   }
+
   const labels = {
     LLUVIA: ["Lluvia", "cat-lluvia"],
     TOLDO: ["Toldo", "cat-toldo"],
+    CLIMA: ["Clima", "cat-clima"],
+    CONTROL: ["Control", "cat-control"],
     CONFIG: ["Ajustes", "cat-config"]
   };
-  tbody.innerHTML = [...eventos].reverse().slice(0, 80).map((ev) => {
+  tbody.innerHTML = [...filtrados].reverse().slice(0, 80).map((ev) => {
     const [lbl, cls] = labels[ev.tipo] || [ev.tipo, "cat-sistema"];
     return `
       <tr>
@@ -613,11 +725,24 @@ function renderizarTablaEventos(eventos) {
 
 function renderizarTablaMuestras(muestras) {
   const tbody = getEl("tbody-muestras");
-  if (!muestras.length) {
-    tbody.innerHTML = '<tr><td colspan="8" class="empty-cell">No hay lecturas registradas aún.</td></tr>';
+  if (!tbody) return;
+  let filtradas = muestras;
+  if (filtroMuestras === "LLUVIA") {
+    filtradas = muestras.filter((m) => Boolean(m.lluvia));
+  } else if (filtroMuestras === "EXTENDIDO") {
+    filtradas = muestras.filter((m) => m.toldo === "EXTENDIDO");
+  } else if (filtroMuestras === "CAMBIOS") {
+    filtradas = muestras.filter((m) => !String(m.motivo_registro || "").toLowerCase().includes("control periódica"));
+  }
+
+  if (!filtradas.length) {
+    const msg = muestras.length
+      ? "No hay lecturas que coincidan con este filtro."
+      : "No hay lecturas registradas aún.";
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">${msg}</td></tr>`;
     return;
   }
-  tbody.innerHTML = [...muestras].reverse().slice(0, 80).map((m) => `
+  tbody.innerHTML = [...filtradas].reverse().slice(0, 80).map((m) => `
     <tr>
       <td>${escapeHtml(m.timestamp)}</td>
       <td>${escapeHtml(m.motivo_registro)}</td>
@@ -637,14 +762,14 @@ function dibujarGraficaSeries(muestras) {
   const rect = canvas.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
 
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = rect.width * dpr;
-  canvas.height = rect.height * dpr;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(rect.width * dpr);
+  canvas.height = Math.round(rect.height * dpr);
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
   const w = rect.width, h = rect.height;
-  const pad = { top: 16, right: 48, bottom: 28, left: 42 };
+  const pad = { top: 20, right: 50, bottom: 26, left: 44 };
   const plotW = w - pad.left - pad.right, plotH = h - pad.top - pad.bottom;
 
   const isDark = document.documentElement.getAttribute("data-theme") === "dark";
@@ -667,7 +792,23 @@ function dibujarGraficaSeries(muestras) {
   const xAt = (i) => pad.left + (i / (pts.length - 1)) * plotW;
   const yTemp = (v) => pad.top + plotH - (Math.max(0, Math.min(maxTemp, v)) / maxTemp) * plotH;
   const yLuz = (v) => pad.top + plotH - (Math.max(0, Math.min(maxLuz, v)) / maxLuz) * plotH;
+  const yHum = (v) => pad.top + plotH - (Math.max(0, Math.min(100, v)) / 100) * plotH;
 
+  // Franjas de lluvia y cinta superior de toldo extendido
+  const stepW = plotW / Math.max(1, pts.length - 1);
+  pts.forEach((m, i) => {
+    const cx = xAt(i);
+    if (m.lluvia) {
+      ctx.fillStyle = isDark ? "rgba(94, 155, 214, 0.16)" : "rgba(36, 87, 138, 0.12)";
+      ctx.fillRect(cx - stepW * 0.5, pad.top, stepW, plotH);
+    }
+    if (m.toldo === "EXTENDIDO") {
+      ctx.fillStyle = isDark ? "#d9922b" : "#9a6116";
+      ctx.fillRect(cx - stepW * 0.45, pad.top - 10, Math.max(4, stepW * 0.9), 5);
+    }
+  });
+
+  // Cuadrícula y ejes
   ctx.strokeStyle = gridColor;
   ctx.lineWidth = 1;
   ctx.font = "600 11px 'Segoe UI', sans-serif";
@@ -680,78 +821,44 @@ function dibujarGraficaSeries(muestras) {
     ctx.fillText(`${Math.round(maxLuz - (maxLuz / 4) * i)}`, w - pad.right + 7, y + 4);
   }
 
-  ctx.strokeStyle = isDark ? "#5e9bd6" : "#24578a"; ctx.lineWidth = 2; ctx.beginPath();
+  // Humedad (verde punteada)
+  ctx.save();
+  ctx.setLineDash([4, 3]);
+  ctx.strokeStyle = isDark ? "#3ba36b" : "#246b47";
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  pts.forEach((m, i) => { const x = xAt(i), y = yHum(m.humedad); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+  ctx.stroke();
+  ctx.restore();
+
+  // Luz solar (azul)
+  ctx.strokeStyle = isDark ? "#5e9bd6" : "#24578a";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
   pts.forEach((m, i) => { const x = xAt(i), y = yLuz(m.luz); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
   ctx.stroke();
 
-  ctx.strokeStyle = isDark ? "#de6458" : "#b43a2f"; ctx.lineWidth = 2.4; ctx.beginPath();
+  // Temperatura (terracota)
+  ctx.strokeStyle = isDark ? "#de6458" : "#b43a2f";
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
   pts.forEach((m, i) => { const x = xAt(i), y = yTemp(m.temperatura); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
   ctx.stroke();
 
   ctx.fillStyle = textColor; ctx.textAlign = "center";
   [0, Math.floor(pts.length / 2), pts.length - 1].forEach((idx) => {
     const ts = (pts[idx].timestamp || "").split(" ")[1] || pts[idx].timestamp || "";
-    ctx.fillText(ts, xAt(idx), h - 8);
+    ctx.fillText(ts, xAt(idx), h - 6);
   });
 
   chartHoverPoints = pts.map((m, i) => ({ x: xAt(i), y: yTemp(m.temperatura), data: m }));
 }
 
-function dibujarGraficaDonut(dist, esPorcentaje = true, totalRegistros = 0) {
-  const canvas = getEl("chart-donut");
-  const legend = getEl("donut-legend");
-  if (!canvas || !legend) return;
-
-  const dpr = window.devicePixelRatio || 1;
-  const size = 148;
-  canvas.width = size * dpr; canvas.height = size * dpr;
-  const ctx = canvas.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-  const items = [
-    { label: "Clima normal", color: "#246b47", val: Number(dist.SISTEMA_ESTABLE || 0) },
-    { label: "Sol o calor fuerte", color: "#b43a2f", val: Number(dist.CONFORT_SOLAR || 0) },
-    { label: "Lluvia o humedad", color: "#24578a", val: Number(dist.PROTECCION_LLUVIA || 0) },
-  ];
-  const total = items.reduce((a, b) => a + b.val, 0);
-
-  ctx.clearRect(0, 0, size, size);
-  const cx = size / 2, cy = size / 2, r = 54, thick = 18;
-
-  if (!total) {
-    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.strokeStyle = "rgba(117,112,103,0.22)"; ctx.lineWidth = thick; ctx.stroke();
-  } else {
-    let start = -Math.PI / 2;
-    items.forEach((it) => {
-      if (!it.val) return;
-      const ang = (it.val / total) * Math.PI * 2;
-      ctx.beginPath(); ctx.arc(cx, cy, r, start, start + ang);
-      ctx.strokeStyle = it.color; ctx.lineWidth = thick; ctx.stroke();
-      start += ang;
-    });
-  }
-
-  const isDark = document.documentElement.getAttribute("data-theme") === "dark";
-  ctx.fillStyle = isDark ? "#efeee8" : "#1d1c19";
-  ctx.font = "700 18px 'Segoe UI', sans-serif"; ctx.textAlign = "center";
-  ctx.fillText(totalRegistros, cx, cy + 4);
-  ctx.fillStyle = isDark ? "#8f8d85" : "#757067";
-  ctx.font = "600 10px 'Segoe UI', sans-serif";
-  ctx.fillText("lecturas", cx, cy + 18);
-
-  legend.innerHTML = items.map((it) => `
-    <div class="d-row">
-      <span class="d-left"><i class="d-dot" style="background:${it.color}"></i>${it.label}</span>
-      <strong>${total ? it.val.toFixed(0) : "0"}%</strong>
-    </div>
-  `).join("");
-}
-
 function descargarCSV() {
-  const filas = ["Fecha_Hora,Temperatura_C,Humedad_Pct,Luz_LDR,Lluvia,Estado_Toldo,Modo"];
+  const filas = ["Fecha_Hora,Motivo,Temperatura_C,Humedad_Pct,Luz_LDR,Lluvia,Estado_Toldo,Modo"];
   historialSesion.muestras.forEach((m) => {
-    filas.push(`"${m.timestamp}",${m.temperatura},${m.humedad},${m.luz},${m.lluvia ? 1 : 0},${m.toldo},${m.modo}`);
+    const mot = String(m.motivo_registro || "").replaceAll('"', '""');
+    filas.push(`"${m.timestamp}","${mot}",${m.temperatura},${m.humedad},${m.luz},${m.lluvia ? 1 : 0},${m.toldo},${m.modo}`);
   });
   const blob = new Blob([filas.join("\n")], { type: "text/csv;charset=utf-8;" });
   const a = document.createElement("a");
@@ -761,7 +868,8 @@ function descargarCSV() {
 }
 
 function imprimirReporte() {
-  if (reportesActuales) renderizarReporteImpresion(reportesActuales);
+  if (!reportesActuales) reportesActuales = construirDatosReportes();
+  if (printReportDirty) renderizarReporteImpresion(reportesActuales);
   setTimeout(() => window.print(), 80);
 }
 
@@ -774,9 +882,11 @@ function reiniciarReportes() {
   historialSesion.retCount = 0;
   historialSesion.lluviaCount = 0;
   historialSesion.muestrasCubierto = 0;
+  historialSesion.ultimaMuestraClima = null;
   historialSesion.conteoNodos = { SISTEMA_ESTABLE: 0, CONFORT_SOLAR: 0, PROTECCION_LLUVIA: 0 };
+  printReportDirty = true;
   cargarReportes(false);
-  showToast("Historial reiniciado");
+  showToast("Historial de sesión reiniciado");
 }
 
 // ---------------- EVENTOS ----------------
@@ -788,7 +898,6 @@ function bindEvents() {
     getEl("theme-label").textContent = next === "dark" ? "Modo claro" : "Modo oscuro";
     if (tabActiva === "reportes" && reportesActuales) {
       dibujarGraficaSeries(reportesActuales.muestras || []);
-      dibujarGraficaDonut(reportesActuales.resumen.distribucion_nodo_pct, true, reportesActuales.resumen.total_muestras);
     }
   });
 
@@ -802,7 +911,12 @@ function bindEvents() {
       document.querySelectorAll(".tab-content").forEach((c) => {
         c.classList.toggle("active", c.id === `tab-${tabActiva}`);
       });
-      if (tabActiva === "reportes") cargarReportes(false);
+      if (tabActiva === "reportes") {
+        if (escenaToldo && typeof escenaToldo.pause === "function") escenaToldo.pause();
+        cargarReportes(false);
+      } else if (escenaToldo && typeof escenaToldo.resume === "function") {
+        escenaToldo.resume();
+      }
     });
   });
 
@@ -813,7 +927,7 @@ function bindEvents() {
   document.querySelectorAll(".preset-link[data-lluvia]").forEach((btn) => {
     btn.addEventListener("click", () => {
       getEl("in-lluvia").value = btn.dataset.lluvia;
-      showToast(`Sensibilidad ajustada a ${btn.dataset.lluvia}. Pulsa Guardar ajustes.`);
+      showToast(`Sensibilidad ajustada a ${btn.dataset.lluvia}. Pulsa Guardar ajustes en ESP32.`);
     });
   });
 
@@ -822,12 +936,35 @@ function bindEvents() {
   getEl("btn-print-rep").addEventListener("click", imprimirReporte);
   getEl("btn-reset-rep").addEventListener("click", reiniciarReportes);
 
+  window.addEventListener("beforeprint", () => {
+    if (!reportesActuales) reportesActuales = construirDatosReportes();
+    if (printReportDirty) renderizarReporteImpresion(reportesActuales);
+  });
+
   document.querySelectorAll("#table-view-switch .period-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       vistaTabla = btn.dataset.tview;
       document.querySelectorAll("#table-view-switch .period-btn").forEach((b) => b.classList.toggle("active", b === btn));
       getEl("wrap-eventos").classList.toggle("hidden", vistaTabla !== "eventos");
       getEl("wrap-muestras").classList.toggle("hidden", vistaTabla !== "muestras");
+      getEl("filter-bar-eventos").classList.toggle("hidden", vistaTabla !== "eventos");
+      getEl("filter-bar-muestras").classList.toggle("hidden", vistaTabla !== "muestras");
+    });
+  });
+
+  document.querySelectorAll("#filter-bar-eventos .filter-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      filtroEventos = chip.dataset.evfilter || "TODOS";
+      document.querySelectorAll("#filter-bar-eventos .filter-chip").forEach((c) => c.classList.toggle("active", c === chip));
+      renderizarTablaEventos(historialSesion.eventos);
+    });
+  });
+
+  document.querySelectorAll("#filter-bar-muestras .filter-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      filtroMuestras = chip.dataset.mfilter || "TODAS";
+      document.querySelectorAll("#filter-bar-muestras .filter-chip").forEach((c) => c.classList.toggle("active", c === chip));
+      renderizarTablaMuestras(historialSesion.muestras);
     });
   });
 
@@ -845,9 +982,9 @@ function bindEvents() {
     }
     if (minD > 28) { tooltip.classList.add("hidden"); return; }
     const m = closest.data;
-    tooltip.innerHTML = `<strong>${escapeHtml(m.timestamp)}</strong><br>Temp: ${Number(m.temperatura).toFixed(1)} °C · Luz: ${m.luz}`;
-    tooltip.style.left = `${Math.min(rect.width - 200, Math.max(8, closest.x + 10))}px`;
-    tooltip.style.top = `${Math.max(8, closest.y - 44)}px`;
+    tooltip.innerHTML = `<strong>${escapeHtml(m.timestamp)}</strong><br>Temp: ${Number(m.temperatura).toFixed(1)} °C · Hum: ${Number(m.humedad).toFixed(0)}% · Luz: ${m.luz}<br>Toldo: ${escapeHtml(traducir(m.toldo))}${m.lluvia ? " · Lluvia" : ""}`;
+    tooltip.style.left = `${Math.min(rect.width - 210, Math.max(8, closest.x + 10))}px`;
+    tooltip.style.top = `${Math.max(8, closest.y - 54)}px`;
     tooltip.classList.remove("hidden");
   });
   chartCanvas.addEventListener("mouseleave", () => tooltip.classList.add("hidden"));
@@ -856,7 +993,9 @@ function bindEvents() {
 document.addEventListener("DOMContentLoaded", () => {
   const canvas = getEl("escena-toldo");
   if (canvas && window.EscenaToldo) {
-    escenaToldo = new window.EscenaToldo(canvas);
+    escenaToldo = new window.EscenaToldo(canvas, {
+      onProgressVisual: sincronizarProgresoVisual
+    });
   }
   bindEvents();
   consultarEstado();
