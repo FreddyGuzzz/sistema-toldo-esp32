@@ -52,8 +52,8 @@ PERFILES_VALIDOS = {"PROTECCION_TOTAL", "SECADO_SOLAR"}
 MODOS_FUENTE_VALIDOS = {"SIMULADOR", "ESP32_REAL"}
 PERIODOS_VALIDOS = {"hoy", "semana", "mes", "todo"}
 
-MOTOR_TICK_SEG = 0.15
-MOTOR_STEP = 5  # 100% / (3.0s / 0.15s) = 5% por tick
+MOTOR_TICK_SEG = 0.05
+MOTOR_STEP = 2.5  # 100% / (2.0s / 0.05s) = 2.5% por tick -> deslizamiento suave en 2.0 s
 SIM_TICK_SEG = 2.0
 REGISTRO_EVAL_TICK_SEG = 3.0
 ESP32_TIMEOUT_SEG = 2.0
@@ -113,7 +113,7 @@ class SimuladorToldo:
             "temperatura": 25.0,
             "humedad": 45.0,
             "lluvia": False,
-            "lluvia_raw": 3850,
+            "lluvia_raw": 3950,
             "umbral_luz": 2000,
             "umbral_temp": 30.0,
             "umbral_lluvia": 2500,
@@ -325,16 +325,16 @@ class SimuladorToldo:
             return
 
         if e["objetivo_toldo"] == "EXTENDIDO":
-            e["progreso_toldo"] = min(100, e["progreso_toldo"] + MOTOR_STEP)
-            if e["progreso_toldo"] >= 100:
+            e["progreso_toldo"] = round(min(100.0, float(e["progreso_toldo"]) + MOTOR_STEP), 1)
+            if e["progreso_toldo"] >= 100.0:
                 e["progreso_toldo"] = 100
                 e["motor_moviendo"] = False
                 e["direccion_motor"] = "DETENIDO"
             else:
                 e["direccion_motor"] = "EXTENDIENDO"
         else:
-            e["progreso_toldo"] = max(0, e["progreso_toldo"] - MOTOR_STEP)
-            if e["progreso_toldo"] <= 0:
+            e["progreso_toldo"] = round(max(0.0, float(e["progreso_toldo"]) - MOTOR_STEP), 1)
+            if e["progreso_toldo"] <= 0.0:
                 e["progreso_toldo"] = 0
                 e["motor_moviendo"] = False
                 e["direccion_motor"] = "DETENIDO"
@@ -360,7 +360,7 @@ class SimuladorToldo:
                 "toldo": e["toldo"],
                 "motor_moviendo": e["motor_moviendo"],
                 "direccion_motor": e["direccion_motor"],
-                "progreso_toldo": e["progreso_toldo"],
+                "progreso_toldo": int(round(e["progreso_toldo"])),
                 "led_color": e["led_color"],
             },
             "config": {
@@ -609,7 +609,7 @@ class SimuladorToldo:
         if raw_explicito is not None:
             self.estado["lluvia_raw"] = max(0, min(4095, int(raw_explicito)))
         else:
-            self.estado["lluvia_raw"] = 950 if self.estado["lluvia"] else 3850
+            self.estado["lluvia_raw"] = 950 if self.estado["lluvia"] else 3950
 
         if self.estado["lluvia"] != anterior:
             if self.estado["lluvia"]:
@@ -687,8 +687,8 @@ class SimuladorToldo:
             elif accion == "ESCENARIO":
                 escenario = str(body.get("escenario", "")).strip().upper()
                 escenarios = {
-                    "ESTABLE": (900, 24.0, 45.0, False, 3850),
-                    "SOL_INTENSO": (3100, 35.5, 35.0, False, 3850),
+                    "ESTABLE": (900, 24.0, 45.0, False, 3950),
+                    "SOL_INTENSO": (3100, 35.5, 35.0, False, 3950),
                     "LLUVIA": (450, 20.5, 82.0, True, 950),
                 }
                 if escenario not in escenarios:
@@ -1045,7 +1045,7 @@ class SimuladorToldo:
                     "lluvia": e["lluvia"],
                     "lluvia_raw": e["lluvia_raw"],
                     "toldo": e["toldo"],
-                    "progreso_toldo": e["progreso_toldo"],
+                    "progreso_toldo": int(round(e["progreso_toldo"])),
                     "nodo": e["nodo"],
                     "modo_automatico": modo_auto,
                     "modo": "AUTO" if modo_auto else "MANUAL",
@@ -1429,6 +1429,8 @@ class SimuladorHandler(BaseHTTPRequestHandler):
         self.send_response(codigo)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
         self._enviar_cors()
         if extra_headers:
             for k, v in extra_headers.items():

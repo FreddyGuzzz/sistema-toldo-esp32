@@ -11,6 +11,8 @@ let vistaTabla = "eventos";
 let sliderBloqueado = false;
 let chartHoverPoints = [];
 let escenaToldo = null;
+let pollTimerId = null;
+let estadoSeq = 0;
 
 const TRADUCCIONES = {
   EXTENDIDO: "Extendido",
@@ -92,6 +94,7 @@ function actualizarUI(data) {
   if (escenaToldo) {
     escenaToldo.setEstado({
       progreso,
+      objetivo: actuadores.toldo || "EN_REPOSO",
       luz,
       temperatura: temp,
       umbralLuz: uLuz,
@@ -153,12 +156,15 @@ function actualizarUI(data) {
   getEl("status-pct").textContent = `${progreso}%`;
   getEl("stage-progress-fill").style.width = `${progreso}%`;
 
-  // 4. Botones de control
+  // 4. Botones de control y aviso de modo manual en reglas
   const esAuto = !!data.modo_automatico;
   const extActivo = !esAuto && (extendido || actuadores.direccion_motor === "EXTENDIENDO");
   getEl("btn-extender").classList.toggle("is-active", extActivo);
   getEl("btn-retraer").classList.toggle("is-active", !esAuto && !extActivo);
   getEl("btn-auto").classList.toggle("is-active", esAuto);
+
+  const manualNotice = getEl("manual-rules-notice");
+  if (manualNotice) manualNotice.classList.toggle("hidden", esAuto);
 
   const btnRain = getEl("btn-toggle-lluvia");
   if (btnRain) {
@@ -237,18 +243,33 @@ function actualizarUI(data) {
   }
 }
 
-// ---------------- PETICIONES AL SERVIDOR ----------------
+// ---------------- PETICIONES AL SERVIDOR (CON POLLING ADAPTATIVO RÁPIDO) ----------------
+function programarSiguientePoll(ms) {
+  if (pollTimerId) clearTimeout(pollTimerId);
+  pollTimerId = setTimeout(consultarEstado, ms);
+}
+
 async function consultarEstado() {
+  const seq = ++estadoSeq;
+  let proximoMs = 850;
   try {
-    const res = await fetch("/api/estado");
+    const res = await fetch("/api/estado", { cache: "no-store" });
     if (!res.ok) throw new Error();
     const data = await res.json();
-    actualizarUI(data);
+    if (seq === estadoSeq) {
+      actualizarUI(data);
+    }
+    if (data?.actuadores?.motor_moviendo) {
+      proximoMs = 110;
+    }
   } catch {
     const connInd = getEl("conn-indicator");
     if (connInd) connInd.classList.add("offline");
     const connText = getEl("conn-text");
     if (connText) connText.textContent = "Sin conexión";
+    proximoMs = 1500;
+  } finally {
+    programarSiguientePoll(proximoMs);
   }
 }
 
@@ -260,7 +281,14 @@ async function enviarControl(accion, extra = {}) {
       body: JSON.stringify({ accion, ...extra }),
     });
     if (!res.ok) throw new Error();
-    await consultarEstado();
+    const payload = await res.json();
+    if (payload && payload.estado) {
+      estadoSeq++;
+      actualizarUI(payload.estado);
+      programarSiguientePoll(payload.estado?.actuadores?.motor_moviendo ? 110 : 850);
+    } else {
+      await consultarEstado();
+    }
     if (tabActiva === "reportes") cargarReportes(false);
     if (accion === "EXTENDER") showToast("Extendiendo el toldo");
     else if (accion === "RETRAER") showToast("Recogiendo el toldo");
@@ -278,7 +306,14 @@ async function cambiarPerfil(perfil) {
       body: JSON.stringify({ perfil_auto: perfil }),
     });
     if (!res.ok) throw new Error();
-    await consultarEstado();
+    const payload = await res.json();
+    if (payload && payload.estado) {
+      estadoSeq++;
+      actualizarUI(payload.estado);
+      programarSiguientePoll(payload.estado?.actuadores?.motor_moviendo ? 110 : 850);
+    } else {
+      await consultarEstado();
+    }
     showToast(
       perfil === "SECADO_SOLAR"
         ? "Con sol fuerte la ropa quedará descubierta"
@@ -324,7 +359,14 @@ async function guardarConfig() {
       }),
     });
     if (!res.ok) throw new Error();
-    await consultarEstado();
+    const payload = await res.json();
+    if (payload && payload.estado) {
+      estadoSeq++;
+      actualizarUI(payload.estado);
+      programarSiguientePoll(payload.estado?.actuadores?.motor_moviendo ? 110 : 850);
+    } else {
+      await consultarEstado();
+    }
     showToast("Ajustes guardados");
   } catch {
     showToast("No se pudieron guardar los ajustes", true);
@@ -418,7 +460,6 @@ function renderizarReportes(data) {
   renderizarTablaEventos(eventos);
   renderizarTablaMuestras(muestras);
   dibujarGraficaSeries(muestras);
-  dibujarGraficaDonut(r.distribucion_nodo_pct || r.distribucion_nodo || {}, Boolean(r.distribucion_nodo_pct), r.total_muestras || 0);
   renderizarReporteImpresion(data);
 }
 
@@ -659,7 +700,7 @@ function dibujarGraficaSeries(muestras) {
 
   const w = rect.width;
   const h = rect.height;
-  const pad = { top: 16, right: 48, bottom: 28, left: 42 };
+  const pad = { top: 22, right: 50, bottom: 28, left: 42 };
   const plotW = w - pad.left - pad.right;
   const plotH = h - pad.top - pad.bottom;
 
@@ -681,9 +722,11 @@ function dibujarGraficaSeries(muestras) {
   const pts = muestras.slice(-60);
   const maxTemp = 50;
   const maxLuz = 4095;
+  const maxHum = 100;
   const xAt = (i) => pad.left + (i / (pts.length - 1)) * plotW;
   const yTemp = (v) => pad.top + plotH - (Math.max(0, Math.min(maxTemp, v)) / maxTemp) * plotH;
   const yLuz = (v) => pad.top + plotH - (Math.max(0, Math.min(maxLuz, v)) / maxLuz) * plotH;
+  const yHum = (v) => pad.top + plotH - (Math.max(0, Math.min(maxHum, v)) / maxHum) * plotH;
 
   ctx.strokeStyle = gridColor;
   ctx.lineWidth = 1;
@@ -705,7 +748,9 @@ function dibujarGraficaSeries(muestras) {
   }
 
   const stepW = plotW / (pts.length - 1);
-  ctx.fillStyle = "rgba(36, 87, 138, 0.14)";
+
+  // Bandas de lluvia
+  ctx.fillStyle = isDark ? "rgba(94, 155, 214, 0.18)" : "rgba(36, 87, 138, 0.14)";
   pts.forEach((m, i) => {
     if (m.lluvia) {
       const startX = Math.max(pad.left, xAt(i) - stepW / 2);
@@ -713,6 +758,29 @@ function dibujarGraficaSeries(muestras) {
       if (rw > 0) ctx.fillRect(startX, pad.top, rw, plotH);
     }
   });
+
+  // Franja superior de toldo extendido (causa -> efecto visible)
+  ctx.fillStyle = isDark ? "#d69b42" : "#9e5f14";
+  pts.forEach((m, i) => {
+    if (m.toldo === "EXTENDIDO") {
+      const startX = Math.max(pad.left, xAt(i) - stepW / 2);
+      const rw = Math.min(w - pad.right - startX, stepW);
+      if (rw > 0) ctx.fillRect(startX, pad.top - 10, rw, 5);
+    }
+  });
+
+  // Línea punteada de humedad (%)
+  ctx.save();
+  ctx.strokeStyle = isDark ? "#4da675" : "#246b47";
+  ctx.lineWidth = 1.6;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  pts.forEach((m, i) => {
+    const x = xAt(i), y = yHum(Number(m.humedad ?? 45));
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+  ctx.restore();
 
   // Línea de luz
   ctx.strokeStyle = isDark ? "#5e9bd6" : "#24578a";
@@ -734,11 +802,11 @@ function dibujarGraficaSeries(muestras) {
   });
   ctx.stroke();
 
-  // Puntos clave sobre la línea
+  // Puntos clave
   ctx.fillStyle = isDark ? "#de6458" : "#b43a2f";
   pts.forEach((m, i) => {
     ctx.beginPath();
-    ctx.arc(xAt(i), yTemp(m.temperatura), 2.5, 0, Math.PI * 2);
+    ctx.arc(xAt(i), yTemp(m.temperatura), 2.8, 0, Math.PI * 2);
     ctx.fill();
   });
 
@@ -750,68 +818,6 @@ function dibujarGraficaSeries(muestras) {
   });
 
   chartHoverPoints = pts.map((m, i) => ({ x: xAt(i), y: yTemp(m.temperatura), data: m }));
-}
-
-function dibujarGraficaDonut(dist, esPorcentaje = false, totalRegistros = 0) {
-  const canvas = getEl("chart-donut");
-  const legend = getEl("donut-legend");
-  if (!canvas || !legend) return;
-
-  const dpr = window.devicePixelRatio || 1;
-  const size = 148;
-  canvas.width = size * dpr;
-  canvas.height = size * dpr;
-  const ctx = canvas.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-  const items = [
-    { label: "Clima normal", color: "#246b47", val: Number(dist.SISTEMA_ESTABLE || 0) },
-    { label: "Sol o calor fuerte", color: "#b43a2f", val: Number(dist.CONFORT_SOLAR || 0) },
-    { label: "Lluvia o humedad", color: "#24578a", val: Number(dist.PROTECCION_LLUVIA || 0) },
-  ];
-  const total = items.reduce((a, b) => a + b.val, 0);
-
-  ctx.clearRect(0, 0, size, size);
-  const cx = size / 2, cy = size / 2, r = 54, thick = 18;
-
-  if (!total) {
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.strokeStyle = "rgba(117,112,103,0.22)";
-    ctx.lineWidth = thick;
-    ctx.stroke();
-  } else {
-    let start = -Math.PI / 2;
-    items.forEach((it) => {
-      if (!it.val) return;
-      const ang = (it.val / total) * Math.PI * 2;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, start, start + ang);
-      ctx.strokeStyle = it.color;
-      ctx.lineWidth = thick;
-      ctx.stroke();
-      start += ang;
-    });
-  }
-
-  const isDark = document.documentElement.getAttribute("data-theme") === "dark";
-  ctx.fillStyle = isDark ? "#efeee8" : "#1d1c19";
-  ctx.font = "700 18px 'Segoe UI', sans-serif";
-  ctx.textAlign = "center";
-  ctx.fillText(esPorcentaje ? totalRegistros : Math.round(total), cx, cy + 4);
-  ctx.fillStyle = isDark ? "#8f8d85" : "#757067";
-  ctx.font = "600 10px 'Segoe UI', sans-serif";
-  ctx.fillText("registros", cx, cy + 18);
-
-  legend.innerHTML = items.map((it) => {
-    const pct = total ? (esPorcentaje ? it.val : (it.val / total) * 100).toFixed(0) : "0";
-    return `
-      <div class="d-row">
-        <span class="d-left"><i class="d-dot" style="background:${it.color}"></i>${it.label}</span>
-        <strong>${pct}%</strong>
-      </div>
-    `;
-  }).join("");
 }
 
 function imprimirReporte() {
@@ -841,11 +847,6 @@ function bindEvents() {
     getEl("theme-label").textContent = next === "dark" ? "Modo claro" : "Modo oscuro";
     if (tabActiva === "reportes" && reportesActuales) {
       dibujarGraficaSeries(reportesActuales.muestras || []);
-      dibujarGraficaDonut(
-        reportesActuales.resumen?.distribucion_nodo_pct || reportesActuales.resumen?.distribucion_nodo || {},
-        Boolean(reportesActuales.resumen?.distribucion_nodo_pct),
-        reportesActuales.resumen?.total_muestras || 0
-      );
     }
   });
 
@@ -909,6 +910,8 @@ function bindEvents() {
       enviarSim();
     });
   });
+  window.addEventListener("mouseup", () => { sliderBloqueado = false; });
+  window.addEventListener("touchend", () => { sliderBloqueado = false; });
   chkVar.addEventListener("change", enviarSim);
 
   // Presets rápidos de lluvia en ajustes
@@ -996,8 +999,7 @@ document.addEventListener("DOMContentLoaded", () => {
   bindEvents();
   consultarEstado();
   cargarReportes(false);
-  setInterval(consultarEstado, 1200);
   setInterval(() => {
     if (tabActiva === "reportes") cargarReportes(false);
-  }, 5000);
+  }, 4500);
 });

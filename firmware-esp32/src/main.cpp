@@ -55,7 +55,7 @@ unsigned long ultimaEvaluacionMs = 0;
 bool evaluacionInicialHecha = false;
 
 // Control seguro del motor L298N y cálculo real de progreso (0..100)
-const unsigned long DURACION_CARRERA_MS = 3000;
+const unsigned long DURACION_CARRERA_MS = 2000;
 const int VELOCIDAD_MOTOR_PWM = 200;
 unsigned long tiempoInicioMotor = 0;
 unsigned long duracionMovimientoMs = DURACION_CARRERA_MS;
@@ -406,7 +406,7 @@ const char index_html[] PROGMEM = R"rawliteral(
       <div class="card">
         <div>
           <h2>3. Configuración de Umbrales y Perfil</h2>
-          <div class="row"><span>Umbral Luz (0-4095)</span><input type="number" min="0" max="4095" id="in-luz" value="1800"></div>
+          <div class="row"><span>Umbral Luz (0-4095)</span><input type="number" min="0" max="4095" id="in-luz" value="2000"></div>
           <div class="row"><span>Umbral Temp (°C, 0-60)</span><input type="number" step="0.5" min="0" max="60" id="in-temp" value="30.0"></div>
           <div class="row"><span>Umbral Lluvia (0-4095)</span><input type="number" min="0" max="4095" id="in-lluvia" value="2500"></div>
           <div class="row">

@@ -1,7 +1,7 @@
 /**
- * EscenaToldo - Animación arquitectónica realista en HTML5 Canvas (60 FPS, HiDPI)
- * Patio residencial texturizado, ropa tendida con pliegues naturales,
- * toldo retráctil mecánico de lona tejida, foco indicador de pared y física de lluvia.
+ * EscenaToldo - Animación arquitectónica HD en HTML5 Canvas (60 FPS, supersampling 2x+)
+ * Toldo deslizable sobre riel con transmisión por cadena y piñones (estilo portón eléctrico),
+ * ropa tendida, patio residencial texturizado, foco indicador de pared y física de lluvia.
  */
 (function (global) {
   "use strict";
@@ -9,18 +9,28 @@
   const SCENE_W = 960;
   const SCENE_H = 540;
   const HORIZON_Y = 368;
-  const WALL_RIGHT_X = 258;
-  const CASSETTE_X = 236;
-  const CASSETTE_Y = 114;
-  const AWNING_START_X = 264;
-  const AWNING_START_Y = 126;
-  const AWNING_MAX_X = 796;
-  const AWNING_MAX_Y = 186;
-  const POST_X = 732;
-  const LINE_START = { x: 260, y: 208 };
-  const LINE_END = { x: 730, y: 206 };
-  const LINE_SAG = 16;
-  const DROP_COUNT = 165;
+  const WALL_RIGHT_X = 252;
+
+  // Geometría del riel superior con ligera pendiente de desagüe (252 -> 806)
+  const RAIL_START_X = 256;
+  const RAIL_START_Y = 132;
+  const RAIL_END_X = 806;
+  const RAIL_END_Y = 152;
+  const RAIL_SPAN_X = RAIL_END_X - RAIL_START_X;
+  const RAIL_SPAN_Y = RAIL_END_Y - RAIL_START_Y;
+  const RAIL_LEN = Math.hypot(RAIL_SPAN_X, RAIL_SPAN_Y);
+  const RAIL_ANGLE = Math.atan2(RAIL_SPAN_Y, RAIL_SPAN_X);
+
+  const AWNING_MIN_OFFSET = 26;  // Paquete plegado junto a la casa en 0%
+  const AWNING_MAX_OFFSET = RAIL_LEN - 20; // Extensión máxima junto al poste en 100%
+  const CARRIER_COUNT = 6; // Carro líder + 5 carros intermedios deslizables
+
+  // Tendedero debajo del toldo
+  const POST_LINE_X = 744;
+  const LINE_START = { x: 254, y: 214 };
+  const LINE_END = { x: 742, y: 212 };
+  const LINE_SAG = 15;
+  const DROP_COUNT = 170;
 
   function clamp(v, min, max) {
     return v < min ? min : v > max ? max : v;
@@ -72,7 +82,14 @@
     );
   }
 
-  // PRNG determinista para texturas y detalles naturales sin parpadeo
+  function railPoint(dist) {
+    const u = clamp(dist / RAIL_LEN, 0, 1);
+    return {
+      x: RAIL_START_X + RAIL_SPAN_X * u,
+      y: RAIL_START_Y + RAIL_SPAN_Y * u,
+    };
+  }
+
   function mulberry32(seed) {
     let a = seed >>> 0;
     return function () {
@@ -93,15 +110,15 @@
       this.canvas = canvasElement;
       this.ctx = canvasElement.getContext("2d");
       this.destroyed = false;
+      this._hasInitialSync = false;
       this.rafId = null;
       this.lastTime = 0;
       this.elapsed = 0;
-      this.rollerAngle = 0;
 
       this.viewport = {
         width: SCENE_W,
         height: SCENE_H,
-        dpr: 1,
+        dpr: 2,
         scale: 1,
         offsetX: 0,
         offsetY: 0,
@@ -109,7 +126,8 @@
 
       this.target = {
         progreso: 0,
-        luz: 1200,
+        objetivo: "EN_REPOSO",
+        luz: 1100,
         temperatura: 25,
         umbralLuz: 2000,
         umbralTemp: 30,
@@ -121,7 +139,7 @@
 
       this.state = {
         progreso: 0,
-        luz: 1200,
+        luz: 1100,
         temperatura: 25,
         rainIntensity: 0,
         sunHeatIntensity: 0,
@@ -157,21 +175,21 @@
         return out;
       }
       try {
-        // 1. Grano fino de aplanado / estuco para la fachada
+        // Estuco arquitectónico fino
         const stCanvas = document.createElement("canvas");
         stCanvas.width = 96;
         stCanvas.height = 96;
         const sctx = stCanvas.getContext("2d");
         if (sctx) {
           const rand = mulberry32(4109);
-          for (let i = 0; i < 650; i++) {
+          for (let i = 0; i < 700; i++) {
             const x = rand() * 96;
             const y = rand() * 96;
-            const r = 0.5 + rand() * 1.3;
-            const light = rand() > 0.52;
+            const r = 0.5 + rand() * 1.1;
+            const light = rand() > 0.5;
             sctx.fillStyle = light
-              ? `rgba(255, 250, 240, ${(0.05 + rand() * 0.06).toFixed(3)})`
-              : `rgba(110, 88, 66, ${(0.04 + rand() * 0.055).toFixed(3)})`;
+              ? `rgba(255, 252, 244, ${(0.045 + rand() * 0.055).toFixed(3)})`
+              : `rgba(104, 84, 62, ${(0.035 + rand() * 0.05).toFixed(3)})`;
             sctx.fillRect(x, y, r, r);
           }
           if (typeof this.ctx.createPattern === "function") {
@@ -179,45 +197,45 @@
           }
         }
 
-        // 2. Micro-trama de lona acrílica tejida para el toldo
+        // Trama fina de lona acrílica tejida
         const wvCanvas = document.createElement("canvas");
-        wvCanvas.width = 12;
-        wvCanvas.height = 12;
+        wvCanvas.width = 10;
+        wvCanvas.height = 10;
         const wctx = wvCanvas.getContext("2d");
         if (wctx) {
-          wctx.fillStyle = "rgba(255,255,255,0.06)";
-          wctx.fillRect(0, 0, 12, 1);
-          wctx.fillRect(0, 6, 12, 1);
-          wctx.fillStyle = "rgba(15,23,42,0.06)";
-          wctx.fillRect(0, 0, 1, 12);
-          wctx.fillRect(6, 0, 1, 12);
+          wctx.fillStyle = "rgba(255,255,255,0.065)";
+          wctx.fillRect(0, 0, 10, 1);
+          wctx.fillRect(0, 5, 10, 1);
+          wctx.fillStyle = "rgba(15,23,42,0.065)";
+          wctx.fillRect(0, 0, 1, 10);
+          wctx.fillRect(5, 0, 1, 10);
           if (typeof this.ctx.createPattern === "function") {
             out.canvasWeave = this.ctx.createPattern(wvCanvas, "repeat");
           }
         }
 
-        // 3. Textura sutil de cerámica / barro cocido para piso
+        // Textura cerámica de piso terracota
         const clCanvas = document.createElement("canvas");
         clCanvas.width = 64;
         clCanvas.height = 64;
         const cctx = clCanvas.getContext("2d");
         if (cctx) {
           const rand = mulberry32(8213);
-          for (let i = 0; i < 260; i++) {
+          for (let i = 0; i < 280; i++) {
             const x = rand() * 64;
             const y = rand() * 64;
             const light = rand() > 0.48;
             cctx.fillStyle = light
-              ? `rgba(255, 230, 200, ${(0.03 + rand() * 0.04).toFixed(3)})`
+              ? `rgba(255, 234, 206, ${(0.03 + rand() * 0.038).toFixed(3)})`
               : `rgba(74, 30, 18, ${(0.035 + rand() * 0.045).toFixed(3)})`;
-            cctx.fillRect(x, y, 1.2, 1.2);
+            cctx.fillRect(x, y, 1.1, 1.1);
           }
           if (typeof this.ctx.createPattern === "function") {
             out.clay = this.ctx.createPattern(clCanvas, "repeat");
           }
         }
       } catch (_err) {
-        // En entornos de prueba sin DOM completo, continuar sin patrones offscreen
+        // Entorno sin canvas offscreen completo
       }
       return out;
     }
@@ -230,18 +248,18 @@
         { x: 405, y: 300, rx: 68, ry: 54, tone: [58, 94, 54] },
         { x: 515, y: 312, rx: 64, ry: 44, tone: [76, 112, 66] },
         { x: 640, y: 306, rx: 72, ry: 50, tone: [60, 96, 56] },
-        { x: 790, y: 294, rx: 82, ry: 58, tone: [64, 102, 58] },
+        { x: 782, y: 294, rx: 82, ry: 58, tone: [64, 102, 58] },
         { x: 912, y: 310, rx: 64, ry: 48, tone: [52, 86, 48] },
       ];
       for (const b of bases) {
         const sub = [];
-        for (let i = 0; i < 14; i++) {
+        for (let i = 0; i < 16; i++) {
           const ang = rand() * Math.PI * 2;
           const dist = Math.sqrt(rand()) * 0.85;
           sub.push({
             dx: Math.cos(ang) * b.rx * dist,
             dy: Math.sin(ang) * b.ry * dist,
-            r: 10 + rand() * 14,
+            r: 9 + rand() * 14,
             shade: rand(),
           });
         }
@@ -257,6 +275,9 @@
       const s = nuevoEstado;
       if (typeof s.progreso === "number" && Number.isFinite(s.progreso)) {
         this.target.progreso = clamp(s.progreso, 0, 100);
+      }
+      if (s.objetivo !== undefined) {
+        this.target.objetivo = String(s.objetivo);
       }
       if (typeof s.luz === "number" && Number.isFinite(s.luz)) {
         this.target.luz = clamp(s.luz, 0, 4095);
@@ -281,6 +302,15 @@
       }
       if (s.nodo !== undefined) {
         this.target.nodo = String(s.nodo || "SISTEMA_ESTABLE");
+      }
+
+      // En la primera sincronización al abrir/recargar la página, reflejar posición real al instante
+      if (!this._hasInitialSync) {
+        this._hasInitialSync = true;
+        this.state.progreso = this.target.progreso;
+        this.state.luz = this.target.luz;
+        this.state.temperatura = this.target.temperatura;
+        this.state.rainIntensity = this.target.lluvia ? 1 : 0;
       }
     }
 
@@ -317,7 +347,8 @@
       const rect = this.canvas.getBoundingClientRect();
       const cssW = Math.max(1, Math.round(rect.width || this.canvas.clientWidth || SCENE_W));
       const cssH = Math.max(1, Math.round(rect.height || this.canvas.clientHeight || SCENE_H));
-      const dpr = Math.min(global.devicePixelRatio || 1, 3);
+      // Mínimo 2x de supersampling para nitidez HD incluso en proyectores o pantallas 1x
+      const dpr = Math.max(2, Math.min(global.devicePixelRatio || 1, 3));
 
       const targetW = Math.round(cssW * dpr);
       const targetH = Math.round(cssH * dpr);
@@ -341,11 +372,11 @@
 
     _initClouds() {
       return [
-        { x: 120, y: 66, scale: 1.05, speed: 9.5, layer: 0 },
-        { x: 360, y: 50, scale: 1.28, speed: 12.5, layer: 1 },
-        { x: 610, y: 74, scale: 1.1, speed: 8.8, layer: 0 },
-        { x: 850, y: 56, scale: 1.32, speed: 11.4, layer: 1 },
-        { x: 1030, y: 82, scale: 0.94, speed: 10.2, layer: 0 },
+        { x: 120, y: 60, scale: 1.05, speed: 9.5 },
+        { x: 360, y: 46, scale: 1.25, speed: 12.2 },
+        { x: 610, y: 68, scale: 1.1, speed: 8.8 },
+        { x: 850, y: 52, scale: 1.3, speed: 11.4 },
+        { x: 1030, y: 76, scale: 0.94, speed: 10.2 },
       ];
     }
 
@@ -360,8 +391,8 @@
     _resetDrop(drop, randomY) {
       const d = drop.depth || 1.0;
       drop.x = -50 + Math.random() * (SCENE_W + 120);
-      drop.y = randomY ? Math.random() * (SCENE_H - 20) : 16 + Math.random() * 55;
-      drop.vy = (510 + Math.random() * 210) * (0.78 + d * 0.25);
+      drop.y = randomY ? Math.random() * (SCENE_H - 20) : 14 + Math.random() * 52;
+      drop.vy = (520 + Math.random() * 210) * (0.78 + d * 0.25);
       drop.vx = (64 + Math.random() * 26) * (0.8 + d * 0.2);
       drop.len = (11 + Math.random() * 11) * d;
       drop.alpha = (0.28 + Math.random() * 0.34) * d;
@@ -376,8 +407,8 @@
         this.splashes.push({
           x,
           y: y - 1,
-          vx: (Math.random() - 0.25) * 85 + 26,
-          vy: -(34 + Math.random() * 62),
+          vx: (Math.random() - 0.25) * 82 + 24,
+          vy: -(32 + Math.random() * 60),
           life: 0,
           maxLife: 0.2 + Math.random() * 0.16,
           size: 1.0 + Math.random() * 1.3,
@@ -412,10 +443,29 @@
     }
 
     _updateSimulation(dt) {
-      const kPos = 1 - Math.exp(-7.5 * dt);
-      const kEnv = 1 - Math.exp(-3.4 * dt);
+      const kEnv = 1 - Math.exp(-3.6 * dt);
 
-      this.state.progreso = lerp(this.state.progreso, this.target.progreso, kPos);
+      // Deslizamiento CONTINUO y fluido (cero saltos por partes):
+      // Cuando el motor está en movimiento, avanzamos de forma continua hacia el objetivo final
+      // sincronizados con la velocidad real del motor (50%/seg -> 2.0s recorrido completo)
+      let objetivoContinuo = this.target.progreso;
+      if (this.target.motorMoviendo) {
+        const dir = String(this.target.direccionMotor || "").toUpperCase();
+        if (dir === "EXTENDIENDO") objetivoContinuo = 100;
+        else if (dir === "RETRAYENDO") objetivoContinuo = 0;
+      }
+
+      const diff = objetivoContinuo - this.state.progreso;
+      if (Math.abs(diff) <= 0.08) {
+        this.state.progreso = objetivoContinuo;
+      } else {
+        // Velocidad de deslizamiento constante tipo cadena de portón (50%/s) con suavizado en extremos
+        const velocidadBase = this.target.motorMoviendo ? 52.0 : 85.0;
+        const maxPaso = velocidadBase * dt;
+        const paso = Math.sign(diff) * Math.min(Math.abs(diff), maxPaso);
+        this.state.progreso = clamp(this.state.progreso + paso, 0, 100);
+      }
+
       this.state.luz = lerp(this.state.luz, this.target.luz, kEnv);
       this.state.temperatura = lerp(this.state.temperatura, this.target.temperatura, kEnv);
       this.state.rainIntensity = lerp(
@@ -447,18 +497,6 @@
       const kWet = 1 - Math.exp(-(targetWet > this.state.wetness ? 2.1 : 1.3) * dt);
       this.state.wetness = lerp(this.state.wetness, targetWet, kWet);
 
-      if (this.target.motorMoviendo) {
-        const dirText = String(this.target.direccionMotor || "").toUpperCase();
-        const dirSign =
-          dirText.includes("REC") ||
-          dirText.includes("RET") ||
-          dirText.includes("CER") ||
-          this.target.direccionMotor === -1
-            ? -1
-            : 1;
-        this.rollerAngle += dt * 4.8 * dirSign;
-      }
-
       const cloudSpeedBoost = this.target.lluvia ? 1.15 : 0.42;
       for (const c of this.clouds) {
         c.x += c.speed * cloudSpeedBoost * dt;
@@ -467,10 +505,13 @@
         }
       }
 
+      // Geometría actual del toldo deslizable para colisiones reales de gotas
       const p = clamp(this.state.progreso / 100, 0, 1);
-      const awningTipX = lerp(AWNING_START_X, AWNING_MAX_X, p);
-      const awningTipY = lerp(AWNING_START_Y, AWNING_MAX_Y, p);
-      const awningActive = p > 0.03;
+      const leadDist = lerp(AWNING_MIN_OFFSET, AWNING_MAX_OFFSET, p);
+      const leadPt = railPoint(leadDist);
+      const awningTipX = leadPt.x;
+      const awningTipY = leadPt.y + 4;
+      const awningActive = p > 0.04;
 
       if (this.state.rainIntensity > 0.02) {
         for (const d of this.drops) {
@@ -479,9 +520,9 @@
           d.y += d.vy * dt;
 
           let hitAwning = false;
-          if (awningActive && d.x >= AWNING_START_X - 2 && d.x <= awningTipX + 2) {
-            const u = clamp((d.x - AWNING_START_X) / Math.max(1, awningTipX - AWNING_START_X), 0, 1);
-            const roofY = lerp(AWNING_START_Y, awningTipY, u);
+          if (awningActive && d.x >= RAIL_START_X && d.x <= awningTipX + 2) {
+            const u = clamp((d.x - RAIL_START_X) / Math.max(1, awningTipX - RAIL_START_X), 0, 1);
+            const roofY = lerp(RAIL_START_Y + 4, awningTipY, u);
             if (prevY <= roofY + 8 && d.y >= roofY) {
               this._spawnAwningSplash(d.x, roofY);
               this._resetDrop(d, false);
@@ -492,9 +533,9 @@
           if (!hitAwning && d.y >= d.groundY) {
             const underAwning =
               awningActive &&
-              d.x >= AWNING_START_X &&
+              d.x >= RAIL_START_X &&
               d.x <= awningTipX - 4 &&
-              d.groundY > AWNING_START_Y;
+              d.groundY > RAIL_START_Y;
             if (!underAwning) {
               this._spawnGroundRing(d.x, d.groundY);
             }
@@ -506,14 +547,14 @@
           }
         }
 
-        // Escurrimiento de gotas desde el faldón frontal del toldo cuando llueve
-        if (awningActive && p > 0.25 && this.edgeDrips.length < 22 && Math.random() < dt * 14) {
+        // Gotas escurriendo por el borde delantero del toldo
+        if (awningActive && p > 0.2 && this.edgeDrips.length < 24 && Math.random() < dt * 15) {
           this.edgeDrips.push({
-            x: awningTipX - 2 - Math.random() * 14,
-            y: awningTipY + 21,
-            vx: 10 + Math.random() * 12,
-            vy: 30 + Math.random() * 40,
-            groundY: HORIZON_Y + 32 + Math.random() * 46,
+            x: awningTipX - 2 - Math.random() * 10,
+            y: awningTipY + 18,
+            vx: 8 + Math.random() * 10,
+            vy: 30 + Math.random() * 35,
+            groundY: HORIZON_Y + 26 + Math.random() * 48,
           });
         }
       }
@@ -558,17 +599,17 @@
       const rain = this.state.rainIntensity;
       const heat = this.state.sunHeatIntensity;
 
-      const lowTop = [78, 96, 122];
-      const lowMid = [132, 148, 170];
+      const lowTop = [74, 94, 122];
+      const lowMid = [128, 146, 170];
       const lowBot = [208, 192, 184];
 
-      const medTop = [58, 128, 206];
-      const medMid = [124, 184, 236];
-      const medBot = [214, 234, 248];
+      const medTop = [46, 118, 202];
+      const medMid = [114, 178, 234];
+      const medBot = [212, 234, 250];
 
-      const highTop = [46, 114, 196];
-      const highMid = [128, 186, 232];
-      const highBot = [248, 226, 182];
+      const highTop = [36, 106, 194];
+      const highMid = [122, 184, 234];
+      const highBot = [250, 224, 176];
 
       let top;
       let mid;
@@ -587,13 +628,13 @@
       }
 
       if (heat > 0.01) {
-        bot = lerpColor(bot, [252, 218, 148], heat * 0.58);
-        mid = lerpColor(mid, [164, 206, 234], heat * 0.28);
+        bot = lerpColor(bot, [254, 214, 136], heat * 0.6);
+        mid = lerpColor(mid, [162, 206, 236], heat * 0.3);
       }
 
-      const stormTop = [36, 48, 64];
-      const stormMid = [66, 82, 102];
-      const stormBot = [118, 132, 148];
+      const stormTop = [34, 46, 62];
+      const stormMid = [62, 78, 98];
+      const stormBot = [114, 128, 146];
 
       return {
         top: lerpColor(top, stormTop, rain),
@@ -626,18 +667,18 @@
 
       const sky = this._getSkyPalette();
       const p = clamp(this.state.progreso / 100, 0, 1);
-      const awningTipX = lerp(AWNING_START_X, AWNING_MAX_X, p);
-      const awningTipY = lerp(AWNING_START_Y, AWNING_MAX_Y, p);
+      const leadDist = lerp(AWNING_MIN_OFFSET, AWNING_MAX_OFFSET, p);
+      const leadPt = railPoint(leadDist);
 
       this._drawSkyAndSun(ctx, sky, fullBounds);
       this._drawClouds(ctx);
       this._drawBackgroundGarden(ctx, fullBounds);
-      this._drawPatioFloor(ctx, fullBounds, p, awningTipX);
-      this._drawClotheslineAndPost(ctx, p, awningTipX);
+      this._drawPatioFloor(ctx, fullBounds, p, leadPt.x);
+      this._drawClotheslineAndPost(ctx, p, leadPt.x);
       this._drawHouseFacade(ctx, fullBounds);
-      this._drawAwningShadow(ctx, p, awningTipX, awningTipY);
+      this._drawAwningShadow(ctx, p, leadPt.x, leadPt.y);
       this._drawBougainvilleaPots(ctx);
-      this._drawRetractableAwning(ctx, p, awningTipX, awningTipY);
+      this._drawChainDriveAwningSystem(ctx, p, leadDist);
       this._drawRainAndSplashes(ctx);
       this._drawAtmosphericGrade(ctx, fullBounds);
 
@@ -653,7 +694,7 @@
       ctx.fillRect(bounds.x, bounds.y, bounds.w, HORIZON_Y - bounds.y + 4);
 
       if (sky.warmGlow > 0.02) {
-        const horizGlow = ctx.createRadialGradient(785, 110, 30, 785, 160, 520);
+        const horizGlow = ctx.createRadialGradient(805, 92, 24, 805, 145, 500);
         horizGlow.addColorStop(0, `rgba(255, 232, 168, ${(0.34 * sky.warmGlow).toFixed(3)})`);
         horizGlow.addColorStop(0.5, `rgba(254, 206, 134, ${(0.14 * sky.warmGlow).toFixed(3)})`);
         horizGlow.addColorStop(1, "rgba(254, 206, 134, 0)");
@@ -662,27 +703,25 @@
       }
 
       if (sky.sunAlpha > 0.03) {
-        const sunX = 790;
-        const sunY = 82;
+        const sunX = 810;
+        const sunY = 74;
         const sunScale = 0.88 + clamp(this.state.luz / 4095, 0, 1) * 0.24;
 
-        // Resplandor atmosférico suave (realista, sin picos caricaturescos)
-        const outerGlow = ctx.createRadialGradient(sunX, sunY, 10, sunX, sunY, 175 * sunScale);
+        const outerGlow = ctx.createRadialGradient(sunX, sunY, 8, sunX, sunY, 165 * sunScale);
         outerGlow.addColorStop(0, `rgba(255, 250, 224, ${(0.58 * sky.sunAlpha).toFixed(3)})`);
         outerGlow.addColorStop(0.28, `rgba(255, 230, 152, ${(0.24 * sky.sunAlpha).toFixed(3)})`);
         outerGlow.addColorStop(0.65, `rgba(254, 212, 128, ${(0.08 * sky.sunAlpha).toFixed(3)})`);
         outerGlow.addColorStop(1, "rgba(254, 212, 128, 0)");
         ctx.fillStyle = outerGlow;
         ctx.beginPath();
-        ctx.arc(sunX, sunY, 175 * sunScale, 0, Math.PI * 2);
+        ctx.arc(sunX, sunY, 165 * sunScale, 0, Math.PI * 2);
         ctx.fill();
 
-        // Haces diagonales suaves cuando hay calor / sol fuerte
         if (sky.warmGlow > 0.03) {
           ctx.save();
           const beamAlpha = 0.075 * sky.warmGlow * (0.9 + 0.1 * Math.sin(this.elapsed * 0.9));
           for (let i = 0; i < 4; i++) {
-            const bx = sunX - 20 - i * 42;
+            const bx = sunX - 20 - i * 44;
             const bw = 46 + i * 16;
             const bGrad = ctx.createLinearGradient(sunX, sunY, bx - 220, HORIZON_Y);
             bGrad.addColorStop(0, `rgba(255, 244, 198, ${(beamAlpha * 1.4).toFixed(3)})`);
@@ -699,20 +738,20 @@
           ctx.restore();
         }
 
-        const disk = ctx.createRadialGradient(sunX - 4, sunY - 4, 2, sunX, sunY, 24 * sunScale);
+        const disk = ctx.createRadialGradient(sunX - 4, sunY - 4, 2, sunX, sunY, 23 * sunScale);
         disk.addColorStop(0, `rgba(255, 255, 245, ${sky.sunAlpha.toFixed(3)})`);
         disk.addColorStop(0.65, `rgba(255, 232, 152, ${(0.95 * sky.sunAlpha).toFixed(3)})`);
-        disk.addColorStop(1, `rgba(248, 196, 86, ${(0.0).toFixed(3)})`);
+        disk.addColorStop(1, "rgba(248, 196, 86, 0)");
         ctx.fillStyle = disk;
         ctx.beginPath();
-        ctx.arc(sunX, sunY, 24 * sunScale, 0, Math.PI * 2);
+        ctx.arc(sunX, sunY, 23 * sunScale, 0, Math.PI * 2);
         ctx.fill();
       }
     }
 
     _drawClouds(ctx) {
       const rain = this.state.rainIntensity;
-      const lowLightMist = smoothstep(1400, 300, this.state.luz) * 0.45;
+      const lowLightMist = smoothstep(1400, 300, this.state.luz) * 0.42;
       const cloudVis = Math.max(rain, 0.2 + lowLightMist);
       if (cloudVis <= 0.02) return;
 
@@ -725,10 +764,8 @@
         const rimTone = lerpColor([255, 254, 252], [132, 144, 160], rain);
         const midTone = lerpColor([238, 244, 250], [88, 102, 120], rain);
         const darkTone = lerpColor([206, 218, 232], [52, 64, 80], rain);
-
         const baseAlpha = rain > 0.15 ? lerp(0.42, 0.94, rain) : 0.25 + lowLightMist * 0.5;
 
-        // Base plana sombreada de la nube
         ctx.fillStyle = rgb(darkTone, baseAlpha * 0.85);
         ctx.beginPath();
         ctx.ellipse(0, 15, 84, 16, 0, 0, Math.PI * 2);
@@ -741,7 +778,6 @@
           { x: 52, y: 6, r: 22 },
           { x: 2, y: 8, r: 26 },
         ];
-
         for (const pf of puffs) {
           const g = ctx.createRadialGradient(pf.x + 6, pf.y - 10, 4, pf.x, pf.y, pf.r);
           g.addColorStop(0, rgb(rimTone, baseAlpha));
@@ -759,20 +795,18 @@
     _drawBackgroundGarden(ctx, bounds) {
       const rainDark = this.state.rainIntensity * 0.22;
 
-      // Silueta arquitectónica lejana de una casa vecina detrás de los árboles (profundidad real)
       const distWall = lerpColor([228, 220, 208], [136, 144, 152], rainDark + 0.18);
       const distRoof = lerpColor([184, 122, 98], [108, 92, 88], rainDark + 0.22);
       ctx.fillStyle = rgb(distWall, 0.72);
-      ctx.fillRect(590, 258, 170, 74);
+      ctx.fillRect(585, 258, 165, 74);
       ctx.fillStyle = rgb(distRoof, 0.72);
       ctx.beginPath();
-      ctx.moveTo(580, 260);
-      ctx.lineTo(675, 224);
-      ctx.lineTo(772, 260);
+      ctx.moveTo(575, 260);
+      ctx.lineTo(668, 224);
+      ctx.lineTo(760, 260);
       ctx.closePath();
       ctx.fill();
 
-      // Cipreses de fondo con iluminación direccional
       const drawCypress = (cx, cy, rx, ry) => {
         const g = ctx.createLinearGradient(cx - rx, cy, cx + rx, cy);
         g.addColorStop(0, rgb(lerpColor([42, 74, 42], [28, 44, 34], rainDark)));
@@ -783,10 +817,9 @@
         ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
         ctx.fill();
       };
-      drawCypress(866, 250, 22, 76);
-      drawCypress(822, 272, 16, 56);
+      drawCypress(872, 250, 22, 76);
+      drawCypress(832, 272, 16, 56);
 
-      // Arboleda con racimos de hojas iluminadas desde la derecha (sol)
       for (const cl of this.foliageLeaves) {
         const darkCol = lerpColor(
           [Math.round(cl.tone[0] * 0.68), Math.round(cl.tone[1] * 0.72), Math.round(cl.tone[2] * 0.72)],
@@ -812,30 +845,27 @@
         }
       }
 
-      // Muro bajo perimetral trasero con textura de estuco y remate de cantera
       const wallGrad = ctx.createLinearGradient(0, 322, 0, HORIZON_Y);
       wallGrad.addColorStop(0, rgb(lerpColor([238, 226, 206], [164, 158, 152], rainDark)));
       wallGrad.addColorStop(1, rgb(lerpColor([218, 203, 180], [142, 138, 134], rainDark)));
       ctx.fillStyle = wallGrad;
-      ctx.fillRect(250, 322, bounds.x + bounds.w - 250, HORIZON_Y - 322);
+      ctx.fillRect(245, 322, bounds.x + bounds.w - 245, HORIZON_Y - 322);
 
       if (this.textures.stucco) {
         ctx.save();
         ctx.fillStyle = this.textures.stucco;
-        ctx.fillRect(250, 322, bounds.x + bounds.w - 250, HORIZON_Y - 322);
+        ctx.fillRect(245, 322, bounds.x + bounds.w - 245, HORIZON_Y - 322);
         ctx.restore();
       }
 
-      // Remate de piedra / moldura superior del muro con bisel y sombra proyectada
       const capGrad = ctx.createLinearGradient(0, 315, 0, 324);
       capGrad.addColorStop(0, rgb(lerpColor([216, 196, 170], [148, 142, 136], rainDark)));
       capGrad.addColorStop(1, rgb(lerpColor([184, 162, 138], [122, 116, 112], rainDark)));
       ctx.fillStyle = capGrad;
-      ctx.fillRect(250, 315, bounds.x + bounds.w - 250, 8);
+      ctx.fillRect(245, 315, bounds.x + bounds.w - 245, 8);
       ctx.fillStyle = "rgba(42, 26, 16, 0.16)";
-      ctx.fillRect(250, 323, bounds.x + bounds.w - 250, 4);
+      ctx.fillRect(245, 323, bounds.x + bounds.w - 245, 4);
 
-      // Juntas discretas en la moldura del muro
       ctx.strokeStyle = "rgba(86, 66, 48, 0.18)";
       ctx.lineWidth = 1;
       for (let mx = 310; mx < 890; mx += 72) {
@@ -845,31 +875,28 @@
         ctx.stroke();
       }
 
-      // Jardinera baja / franja de pasto junto al muro trasero
       const grassGrad = ctx.createLinearGradient(0, HORIZON_Y - 10, 0, HORIZON_Y + 2);
       grassGrad.addColorStop(0, rgb(lerpColor([98, 136, 72], [56, 82, 50], rainDark)));
       grassGrad.addColorStop(1, rgb(lerpColor([68, 102, 50], [40, 62, 38], rainDark)));
       ctx.fillStyle = grassGrad;
-      ctx.fillRect(250, HORIZON_Y - 9, bounds.x + bounds.w - 250, 11);
+      ctx.fillRect(245, HORIZON_Y - 9, bounds.x + bounds.w - 245, 11);
 
-      // Pilar derecho del muro
-      const pilGrad = ctx.createLinearGradient(892, 262, 960, 262);
+      const pilGrad = ctx.createLinearGradient(894, 262, 960, 262);
       pilGrad.addColorStop(0, rgb(lerpColor([236, 222, 200], [160, 154, 148], rainDark)));
       pilGrad.addColorStop(0.25, rgb(lerpColor([224, 208, 184], [148, 142, 136], rainDark)));
       pilGrad.addColorStop(1, rgb(lerpColor([204, 188, 164], [134, 130, 126], rainDark)));
       ctx.fillStyle = pilGrad;
-      ctx.fillRect(894, 262, bounds.x + bounds.w - 894, HORIZON_Y - 262);
+      ctx.fillRect(896, 262, bounds.x + bounds.w - 896, HORIZON_Y - 262);
       ctx.fillStyle = rgb(lerpColor([196, 174, 148], [128, 122, 118], rainDark));
-      ctx.fillRect(888, 254, bounds.x + bounds.w - 888, 9);
+      ctx.fillRect(890, 254, bounds.x + bounds.w - 890, 9);
       ctx.fillStyle = "rgba(38, 24, 14, 0.16)";
-      ctx.fillRect(894, 263, bounds.x + bounds.w - 894, 4);
+      ctx.fillRect(896, 263, bounds.x + bounds.w - 896, 4);
     }
 
     _drawPatioFloor(ctx, bounds, p, awningTipX) {
       const rain = this.state.rainIntensity;
       const wetFloor = rain * 0.28;
 
-      // Base de loseta terracota cálida
       const floorGrad = ctx.createLinearGradient(0, HORIZON_Y, 0, bounds.y + bounds.h);
       floorGrad.addColorStop(0, rgb(lerpColor([198, 126, 94], [126, 82, 68], wetFloor)));
       floorGrad.addColorStop(0.55, rgb(lerpColor([184, 112, 82], [112, 72, 58], wetFloor)));
@@ -888,8 +915,7 @@
       const rowY = [];
       for (let r = 0; r <= rows; r++) {
         const t = r / rows;
-        const y = HORIZON_Y + Math.pow(t, 1.25) * (SCENE_H - HORIZON_Y + 38);
-        rowY.push(y);
+        rowY.push(HORIZON_Y + Math.pow(t, 1.25) * (SCENE_H - HORIZON_Y + 38));
       }
 
       const cols = 15;
@@ -928,9 +954,8 @@
         ctx.fillRect(bounds.x, HORIZON_Y, bounds.w, bounds.y + bounds.h - HORIZON_Y);
       }
 
-      // Brillo húmedo realista en zona descubierta del patio cuando llueve
       if (rain > 0.04) {
-        const dryRightX = p > 0.08 ? awningTipX - 18 : 254;
+        const dryRightX = p > 0.08 ? awningTipX - 16 : 254;
         const sheen = ctx.createLinearGradient(0, HORIZON_Y, 0, SCENE_H);
         sheen.addColorStop(0, `rgba(182, 206, 228, ${(0.2 * rain).toFixed(3)})`);
         sheen.addColorStop(0.55, `rgba(156, 184, 212, ${(0.12 * rain).toFixed(3)})`);
@@ -939,10 +964,8 @@
         ctx.fillRect(dryRightX, HORIZON_Y, bounds.x + bounds.w - dryRightX, SCENE_H - HORIZON_Y + 20);
       }
 
-      // Líneas de junta de mortero con ligero bisel superior
       ctx.strokeStyle = `rgba(92, 48, 34, ${(0.36 + wetFloor * 0.22).toFixed(3)})`;
       ctx.lineWidth = 1.15;
-
       for (let r = 0; r <= rows; r++) {
         ctx.beginPath();
         ctx.moveTo(bounds.x, rowY[r]);
@@ -960,59 +983,50 @@
         ctx.stroke();
       }
 
-      // Oclusión ambiental al pie del muro trasero
       const wallContact = ctx.createLinearGradient(0, HORIZON_Y, 0, HORIZON_Y + 18);
       wallContact.addColorStop(0, "rgba(38, 18, 12, 0.28)");
       wallContact.addColorStop(1, "rgba(38, 18, 12, 0)");
       ctx.fillStyle = wallContact;
-      ctx.fillRect(250, HORIZON_Y, bounds.x + bounds.w - 250, 18);
+      ctx.fillRect(245, HORIZON_Y, bounds.x + bounds.w - 245, 18);
 
       ctx.restore();
     }
 
     _drawClotheslineAndPost(ctx, p, awningTipX) {
-      // Poste tubular galvanizado con brillo cilíndrico realista
-      const postGrad = ctx.createLinearGradient(POST_X - 5, 0, POST_X + 6, 0);
-      postGrad.addColorStop(0, "#3b4754");
-      postGrad.addColorStop(0.35, "#8d9aa8");
-      postGrad.addColorStop(0.62, "#cbd5e1");
+      const sunFactor = clamp(this.state.luz / 2400, 0.25, 1) * (1 - this.state.rainIntensity * 0.6);
+
+      // Poste del tendedero (ligeramente detrás del pilar estructural del riel)
+      const postGrad = ctx.createLinearGradient(POST_LINE_X - 4, 0, POST_LINE_X + 5, 0);
+      postGrad.addColorStop(0, "#475569");
+      postGrad.addColorStop(0.5, "#cbd5e1");
       postGrad.addColorStop(1, "#334155");
 
-      // Sombra proyectada del poste en el patio
-      const sunFactor = clamp(this.state.luz / 2400, 0.25, 1) * (1 - this.state.rainIntensity * 0.6);
-      ctx.fillStyle = `rgba(42, 20, 12, ${(0.24 * sunFactor + 0.08).toFixed(3)})`;
+      ctx.fillStyle = `rgba(42, 20, 12, ${(0.22 * sunFactor + 0.08).toFixed(3)})`;
       ctx.beginPath();
-      ctx.ellipse(POST_X - 18, 396, 26, 5.5, -0.06, 0, Math.PI * 2);
+      ctx.ellipse(POST_LINE_X - 14, 392, 20, 4.5, -0.05, 0, Math.PI * 2);
       ctx.fill();
 
-      // Base de concreto / zapata con volumen
-      const baseGrad = ctx.createLinearGradient(POST_X - 12, 383, POST_X + 12, 398);
-      baseGrad.addColorStop(0, "#b8b5ae");
-      baseGrad.addColorStop(1, "#7b7870");
-      ctx.fillStyle = baseGrad;
-      roundRectPath(ctx, POST_X - 12, 383, 24, 15, 3);
+      ctx.fillStyle = "#9e9b93";
+      roundRectPath(ctx, POST_LINE_X - 10, 381, 20, 13, 2.5);
       ctx.fill();
-      ctx.fillStyle = "rgba(30,25,20,0.22)";
-      ctx.fillRect(POST_X - 12, 393, 24, 5);
 
       ctx.fillStyle = postGrad;
-      ctx.fillRect(POST_X - 5, 192, 10, 194);
+      ctx.fillRect(POST_LINE_X - 4, 202, 8, 182);
 
-      // Tapón superior y armella metálica
-      ctx.fillStyle = "#2b3544";
-      roundRectPath(ctx, POST_X - 7, 188, 14, 6, 2);
+      ctx.fillStyle = "#334155";
+      roundRectPath(ctx, POST_LINE_X - 6, 198, 12, 5, 2);
       ctx.fill();
+
       ctx.strokeStyle = "#64748b";
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.arc(POST_X - 7, LINE_END.y, 4, 0, Math.PI * 2);
+      ctx.arc(POST_LINE_X - 6, LINE_END.y, 3.6, 0, Math.PI * 2);
       ctx.stroke();
-
       ctx.beginPath();
-      ctx.arc(LINE_START.x, LINE_START.y, 4, 0, Math.PI * 2);
+      ctx.arc(LINE_START.x, LINE_START.y, 3.6, 0, Math.PI * 2);
       ctx.stroke();
 
-      // Cuerda trenzada del tendedero con sombra suave
+      // Cuerda trenzada con brillo
       ctx.strokeStyle = "rgba(255,255,255,0.22)";
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -1037,10 +1051,9 @@
       );
       ctx.stroke();
 
-      const breezeAmp = 0.042 + this.state.rainIntensity * 0.055;
+      const breezeAmp = 0.04 + this.state.rainIntensity * 0.055;
       const breezeSpeed = 1 + this.state.rainIntensity * 0.65;
 
-      // Sombra tenue de las prendas sobre el patio cuando hace sol y el toldo está recogido
       if (p < 0.5 && sunFactor > 0.25) {
         const clothShadowAlpha = 0.1 * sunFactor * (1 - p * 1.4);
         if (clothShadowAlpha > 0.01) {
@@ -1061,7 +1074,7 @@
           Math.sin(this.elapsed * g.freq * breezeSpeed + g.phase) * breezeAmp +
           Math.sin(this.elapsed * 0.72 + g.phase) * 0.014;
 
-        const covered = p > 0.03 && cx <= awningTipX - 4;
+        const covered = p > 0.04 && cx <= awningTipX - 4;
         let wetAmt = this.state.wetness;
         if (this.state.progreso >= 72) {
           wetAmt = 0;
@@ -1074,10 +1087,9 @@
     }
 
     _drawFabricFolds(ctx, x0, y0, w, h, darkCol, hiCol) {
-      // Pliegues verticales suaves para sensación de tela real
       const foldGrad = ctx.createLinearGradient(x0, y0, x0 + w, y0);
       foldGrad.addColorStop(0, rgb(darkCol, 0.22));
-      foldGrad.addColorStop(0.24, rgb(hiCol, 0.2));
+      foldGrad.addColorStop(0.24, rgb(hiCol, 0.22));
       foldGrad.addColorStop(0.5, rgb(darkCol, 0.14));
       foldGrad.addColorStop(0.76, rgb(hiCol, 0.24));
       foldGrad.addColorStop(1, rgb(darkCol, 0.2));
@@ -1088,7 +1100,6 @@
     _drawGarment(ctx, g, cx, cy, angle, wetAmt) {
       ctx.save();
       ctx.translate(cx, cy);
-
       const pinOffsets = [-g.w * 0.26, g.w * 0.26];
 
       ctx.save();
@@ -1122,7 +1133,6 @@
         ctx.fill();
         ctx.clip();
         this._drawFabricFolds(ctx, -27, 2, 54, g.h + 6, sh, hi);
-        // Sombra suave bajo cuello
         ctx.strokeStyle = rgb(sh, 0.55);
         ctx.lineWidth = 2;
         ctx.beginPath();
@@ -1130,20 +1140,8 @@
         ctx.stroke();
         ctx.restore();
 
-        ctx.strokeStyle = rgb(sh, 0.72);
+        ctx.strokeStyle = rgb(sh, 0.75);
         ctx.lineWidth = 1.25;
-        ctx.beginPath();
-        ctx.moveTo(-14, 2);
-        ctx.lineTo(-27, 13);
-        ctx.lineTo(-22, 26);
-        ctx.lineTo(-14, 21);
-        ctx.lineTo(-15, g.h - 2 + wave * 0.4);
-        ctx.quadraticCurveTo(0, g.h + 3 + wave, 15, g.h - 2 - wave * 0.4);
-        ctx.lineTo(14, 21);
-        ctx.lineTo(22, 26);
-        ctx.lineTo(27, 13);
-        ctx.lineTo(14, 2);
-        ctx.quadraticCurveTo(0, 9, -14, 2);
         ctx.stroke();
       } else if (g.type === "jeans_indigo") {
         const base = darken([54, 84, 128]);
@@ -1165,18 +1163,16 @@
         ctx.fill();
         ctx.clip();
         this._drawFabricFolds(ctx, -20, 2, 40, g.h + 6, sh, hi);
-        // Desgaste sutil en muslos
         ctx.fillStyle = rgb(hi, 0.18);
         ctx.fillRect(-14, 26, 8, 34);
         ctx.fillRect(6, 26, 8, 34);
         ctx.restore();
 
-        ctx.strokeStyle = rgb(sh, 0.8);
+        ctx.strokeStyle = rgb(sh, 0.82);
         ctx.lineWidth = 1.3;
         ctx.stroke();
 
-        // Costura ocre clásica de mezclilla y bolsillos
-        ctx.strokeStyle = "rgba(218, 174, 108, 0.55)";
+        ctx.strokeStyle = "rgba(218, 174, 108, 0.58)";
         ctx.lineWidth = 0.9;
         ctx.beginPath();
         ctx.moveTo(-15, 9);
@@ -1240,11 +1236,10 @@
         this._drawFabricFolds(ctx, -26, 2, 52, g.h + 6, sh, hi);
         ctx.restore();
 
-        ctx.strokeStyle = rgb(sh, 0.75);
+        ctx.strokeStyle = rgb(sh, 0.76);
         ctx.lineWidth = 1.25;
         ctx.stroke();
 
-        // Cuello, tapeta y botones nacarados
         ctx.fillStyle = rgb(hi);
         ctx.beginPath();
         ctx.moveTo(-11, 2);
@@ -1272,7 +1267,6 @@
         }
       }
 
-      // Pinzas de madera con resorte metálico
       for (const px of pinOffsets) {
         ctx.fillStyle = "#c99763";
         roundRectPath(ctx, px - 2.3, -7.5, 4.6, 12.5, 1.2);
@@ -1290,24 +1284,21 @@
     _drawHouseFacade(ctx, bounds) {
       const rainDark = this.state.rainIntensity * 0.16;
       const leftX = Math.min(0, bounds ? bounds.x : 0);
-      const wallSpan = 250 - leftX;
+      const wallSpan = 244 - leftX;
 
-      // Sombra de contacto de la casa sobre las losetas
       const floorSh = ctx.createLinearGradient(0, 390, 0, 416);
       floorSh.addColorStop(0, "rgba(38, 16, 10, 0.34)");
       floorSh.addColorStop(1, "rgba(38, 16, 10, 0)");
       ctx.fillStyle = floorSh;
-      ctx.fillRect(leftX, 390, 268 - leftX, 26);
+      ctx.fillRect(leftX, 390, 264 - leftX, 26);
 
-      // Pared principal de estuco crema cálido
-      const wallGrad = ctx.createLinearGradient(0, 96, 256, 394);
+      const wallGrad = ctx.createLinearGradient(0, 96, 250, 394);
       wallGrad.addColorStop(0, rgb(lerpColor([244, 235, 218], [188, 182, 174], rainDark)));
       wallGrad.addColorStop(0.65, rgb(lerpColor([234, 222, 200], [176, 171, 162], rainDark)));
       wallGrad.addColorStop(1, rgb(lerpColor([222, 208, 184], [164, 159, 152], rainDark)));
       ctx.fillStyle = wallGrad;
       ctx.fillRect(leftX, 96, wallSpan, 298);
 
-      // Textura de estuco sutil
       if (this.textures.stucco) {
         ctx.save();
         ctx.fillStyle = this.textures.stucco;
@@ -1315,13 +1306,12 @@
         ctx.restore();
       }
 
-      // Arista derecha sombreada de la fachada (profundidad 3D)
       ctx.fillStyle = rgb(lerpColor([206, 190, 166], [150, 145, 138], rainDark));
-      ctx.fillRect(250, 96, WALL_RIGHT_X - 250, 298);
+      ctx.fillRect(244, 96, WALL_RIGHT_X - 244, 298);
       ctx.fillStyle = "rgba(255, 250, 240, 0.28)";
-      ctx.fillRect(248.5, 96, 1.5, 298);
+      ctx.fillRect(242.5, 96, 1.5, 298);
 
-      // Bajante pluvial metálico discreto en esquina izquierda de la fachada
+      // Bajante pluvial
       const pipeGrad = ctx.createLinearGradient(8, 0, 18, 0);
       pipeGrad.addColorStop(0, "#6e6860");
       pipeGrad.addColorStop(0.45, "#a8a299");
@@ -1330,27 +1320,25 @@
       ctx.fillRect(18, 102, 4, 286);
       ctx.fillStyle = pipeGrad;
       ctx.fillRect(9, 102, 9, 286);
-      // Abrazaderas del bajante
       ctx.fillStyle = "#4b4640";
       ctx.fillRect(7, 166, 13, 4);
       ctx.fillRect(7, 276, 13, 4);
 
-      // Zoclo inferior de piedra natural con bloques sutiles
+      // Zoclo inferior de piedra natural
       const zocloGrad = ctx.createLinearGradient(0, 352, 0, 394);
       zocloGrad.addColorStop(0, rgb(lerpColor([176, 150, 128], [126, 114, 102], rainDark)));
       zocloGrad.addColorStop(1, rgb(lerpColor([148, 122, 102], [104, 94, 84], rainDark)));
       ctx.fillStyle = zocloGrad;
       ctx.fillRect(leftX, 352, wallSpan, 42);
       ctx.fillStyle = rgb(lerpColor([132, 108, 90], [92, 82, 74], rainDark));
-      ctx.fillRect(250, 352, 8, 42);
+      ctx.fillRect(244, 352, 8, 42);
 
-      // Juntas de sillares de piedra en el zoclo
       ctx.strokeStyle = "rgba(68, 48, 36, 0.22)";
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(leftX, 372);
-      ctx.lineTo(250, 372);
-      for (let sx = Math.floor(leftX / 44) * 44; sx < 250; sx += 44) {
+      ctx.lineTo(244, 372);
+      for (let sx = Math.floor(leftX / 44) * 44; sx < 244; sx += 44) {
         ctx.moveTo(sx, 352);
         ctx.lineTo(sx, 372);
         ctx.moveTo(sx + 20, 372);
@@ -1358,38 +1346,35 @@
       }
       ctx.stroke();
 
-      // Moldura superior del zoclo
       ctx.fillStyle = rgb(lerpColor([198, 174, 150], [142, 130, 118], rainDark));
-      ctx.fillRect(leftX, 349, 258 - leftX, 4);
+      ctx.fillRect(leftX, 349, 252 - leftX, 4);
 
-      // Sombra proyectada bajo el alero
       const eaveShadow = ctx.createLinearGradient(0, 104, 0, 132);
       eaveShadow.addColorStop(0, "rgba(48, 30, 18, 0.34)");
       eaveShadow.addColorStop(1, "rgba(48, 30, 18, 0)");
       ctx.fillStyle = eaveShadow;
-      ctx.fillRect(leftX, 104, 258 - leftX, 28);
+      ctx.fillRect(leftX, 104, 252 - leftX, 28);
 
-      // Alero de madera, vigas y canaleta metálica
       ctx.fillStyle = "#5f3b22";
-      ctx.fillRect(leftX, 96, 270 - leftX, 10);
-      for (let bx = Math.floor(leftX / 52) * 52; bx < 260; bx += 52) {
+      ctx.fillRect(leftX, 96, 264 - leftX, 10);
+      for (let bx = Math.floor(leftX / 52) * 52; bx < 254; bx += 52) {
         ctx.fillStyle = "#482b18";
         ctx.fillRect(bx, 104, 13, 8);
         ctx.fillStyle = "#7a4e30";
         ctx.fillRect(bx + 1, 104, 3, 7);
       }
 
-      // Tejado inclinado con tejas cerámicas de barro
+      // Tejado de barro
       ctx.fillStyle = rgb(lerpColor([168, 78, 52], [126, 64, 46], rainDark));
       ctx.beginPath();
       ctx.moveTo(leftX, 42);
-      ctx.lineTo(246, 42);
-      ctx.lineTo(276, 96);
+      ctx.lineTo(240, 42);
+      ctx.lineTo(270, 96);
       ctx.lineTo(leftX, 96);
       ctx.closePath();
       ctx.fill();
 
-      for (let tx = Math.floor((leftX - 18) / 17) * 17; tx < 262; tx += 17) {
+      for (let tx = Math.floor((leftX - 18) / 17) * 17; tx < 256; tx += 17) {
         const tileG = ctx.createLinearGradient(tx, 44, tx + 16, 96);
         tileG.addColorStop(0, rgb(lerpColor([204, 104, 72], [146, 80, 60], rainDark)));
         tileG.addColorStop(0.55, rgb(lerpColor([176, 82, 54], [128, 66, 48], rainDark)));
@@ -1403,7 +1388,6 @@
         ctx.closePath();
         ctx.fill();
 
-        // Brillo curvo en la cresta de cada teja
         ctx.strokeStyle = "rgba(255, 214, 184, 0.24)";
         ctx.lineWidth = 1.2;
         ctx.beginPath();
@@ -1411,26 +1395,23 @@
         ctx.lineTo(tx + 13, 94);
         ctx.stroke();
 
-        // Boca inferior sombreada de la teja
         ctx.fillStyle = rgb(lerpColor([106, 40, 26], [78, 34, 24], rainDark));
         ctx.beginPath();
         ctx.arc(tx + 16.5, 96, 7.2, Math.PI, 0);
         ctx.fill();
       }
 
-      // Canaleta sutil en el borde del alero
       ctx.fillStyle = "#5c5750";
-      ctx.fillRect(leftX, 93, 276 - leftX, 4);
+      ctx.fillRect(leftX, 93, 270 - leftX, 4);
       ctx.fillStyle = "#8a847b";
-      ctx.fillRect(leftX, 93, 276 - leftX, 1.3);
+      ctx.fillRect(leftX, 93, 270 - leftX, 1.3);
 
-      // Puerta francesa de madera con hueco arquitectónico
-      const doorX = 36;
+      // Puerta francesa
+      const doorX = 34;
       const doorY = 186;
-      const doorW = 94;
+      const doorW = 92;
       const doorH = 204;
 
-      // Escalón de cantera con sombra
       ctx.fillStyle = "rgba(38, 18, 12, 0.22)";
       ctx.fillRect(doorX - 10, 394, doorW + 22, 5);
       ctx.fillStyle = "#c9baa5";
@@ -1438,25 +1419,22 @@
       ctx.fillStyle = "#e2d6c4";
       ctx.fillRect(doorX - 8, 386, doorW + 16, 2);
 
-      // Sombra de derrame / hueco del marco
       ctx.fillStyle = "rgba(44, 24, 14, 0.22)";
       ctx.fillRect(doorX - 2, doorY - 2, doorW + 5, doorH + 2);
 
       ctx.fillStyle = "#5f361e";
       roundRectPath(ctx, doorX, doorY, doorW, doorH, 2.5);
       ctx.fill();
-
       ctx.fillStyle = "#7d4b2d";
       ctx.fillRect(doorX + 6, doorY + 6, doorW - 12, doorH - 10);
 
-      // Cristales de la puerta con profundidad interior cálida + reflejo del cielo
       const glassTop = lerpColor([136, 178, 206], [74, 96, 118], rainDark);
       const glassBot = lerpColor([58, 78, 96], [42, 56, 72], rainDark);
       for (let r = 0; r < 3; r++) {
         for (let col = 0; col < 2; col++) {
-          const gx = doorX + 12 + col * 37;
+          const gx = doorX + 12 + col * 36;
           const gy = doorY + 14 + r * 40;
-          const gw = 32;
+          const gw = 31;
           const gh = 34;
 
           const gGrad = ctx.createLinearGradient(gx, gy, gx + gw, gy + gh);
@@ -1466,12 +1444,10 @@
           ctx.fillStyle = gGrad;
           ctx.fillRect(gx, gy, gw, gh);
 
-          // Insinuación de cortina interior cálida
           ctx.fillStyle = "rgba(232, 214, 186, 0.14)";
           ctx.fillRect(gx + 2, gy + 2, 10, gh - 4);
 
-          // Reflejo diagonal nítido en vidrio
-          ctx.fillStyle = "rgba(255, 255, 255, 0.2)";
+          ctx.fillStyle = "rgba(255, 255, 255, 0.22)";
           ctx.beginPath();
           ctx.moveTo(gx + 2, gy);
           ctx.lineTo(gx + 15, gy);
@@ -1481,7 +1457,6 @@
         }
       }
 
-      // Tablero inferior con moldura y manija de bronce
       ctx.fillStyle = "#62381f";
       ctx.fillRect(doorX + 12, doorY + 138, doorW - 24, 50);
       ctx.strokeStyle = "#4a2915";
@@ -1494,15 +1469,14 @@
       ctx.fillStyle = "#f2d688";
       ctx.fillRect(doorX + doorW - 13, doorY + 116, 1.5, 12);
 
-      // Ventana de madera con derrame y repisa
-      const winX = 152;
+      // Ventana
+      const winX = 148;
       const winY = 196;
-      const winW = 76;
+      const winW = 74;
       const winH = 88;
 
       ctx.fillStyle = "rgba(38, 22, 12, 0.18)";
       ctx.fillRect(winX - 4, winY + winH + 1, winW + 10, 9);
-
       ctx.fillStyle = "#633a21";
       roundRectPath(ctx, winX, winY, winW, winH, 2.5);
       ctx.fill();
@@ -1514,17 +1488,16 @@
       ctx.fillStyle = wGlass;
       ctx.fillRect(winX + 7, winY + 7, winW - 14, winH - 14);
 
-      // Cortina interior sutil tras el cristal
       ctx.fillStyle = "rgba(238, 222, 198, 0.16)";
       ctx.beginPath();
       ctx.moveTo(winX + 7, winY + 7);
-      ctx.lineTo(winX + 26, winY + 7);
-      ctx.quadraticCurveTo(winX + 19, winY + 46, winX + 22, winY + winH - 7);
+      ctx.lineTo(winX + 25, winY + 7);
+      ctx.quadraticCurveTo(winX + 18, winY + 46, winX + 21, winY + winH - 7);
       ctx.lineTo(winX + 7, winY + winH - 7);
       ctx.closePath();
       ctx.fill();
 
-      ctx.fillStyle = "rgba(255, 255, 255, 0.18)";
+      ctx.fillStyle = "rgba(255, 255, 255, 0.2)";
       ctx.beginPath();
       ctx.moveTo(winX + 10, winY + 7);
       ctx.lineTo(winX + 34, winY + 7);
@@ -1540,21 +1513,17 @@
       roundRectPath(ctx, winX - 5, winY + winH - 3, winW + 10, 7, 2);
       ctx.fill();
 
-      // Foco / lámpara piloto LED montada junto al cassette del toldo
+      // Foco indicador físico de pared junto al motor del riel
       this._drawWallLedFixture(ctx);
     }
 
     _drawWallLedFixture(ctx) {
-      const cx = 214;
+      const cx = 204;
       const cy = 154;
       const bulbX = cx + 1.2;
       const bulbY = cy + 0.8;
-      const bulbR = 7.2;
+      const bulbR = 7.4;
 
-      // Regla del equipo:
-      // Rojo -> calor/sol (CONFORT_SOLAR)
-      // Azul -> lluvia/humedad (PROTECCION_LLUVIA o lluvia === true)
-      // Verde -> normal (SISTEMA_ESTABLE)
       const isRain =
         this.target.lluvia === true || this.target.nodo === "PROTECCION_LLUVIA";
       const isSolarComfort = !isRain && this.target.nodo === "CONFORT_SOLAR";
@@ -1578,49 +1547,37 @@
 
       const pulse = 0.93 + 0.07 * Math.sin(this.elapsed * 2.5);
 
-      // Pequeño tubo conduit rígido que conecta la caja del toldo con el foco de pared
+      // Tubo conduit metálico que une el foco con la caja del motor
       ctx.strokeStyle = "#475569";
       ctx.lineWidth = 3;
       ctx.beginPath();
       ctx.moveTo(cx + 8, cy - 2);
-      ctx.lineTo(CASSETTE_X + 2, cy - 2);
-      ctx.lineTo(CASSETTE_X + 2, CASSETTE_Y + 28);
+      ctx.lineTo(234, cy - 2);
+      ctx.lineTo(234, 144);
       ctx.stroke();
 
-      // Halo realista proyectado sobre el estuco de la pared
       ctx.save();
       ctx.beginPath();
       ctx.rect(0, 106, WALL_RIGHT_X, 245);
       ctx.clip();
 
-      const outerHaloR = 42 * pulse;
+      const outerHaloR = 44 * pulse;
       const wallHalo = ctx.createRadialGradient(cx, cy, 4, cx, cy, outerHaloR);
-      wallHalo.addColorStop(0, rgb(glowRgb, 0.36));
-      wallHalo.addColorStop(0.36, rgb(glowRgb, 0.18));
+      wallHalo.addColorStop(0, rgb(glowRgb, 0.38));
+      wallHalo.addColorStop(0.36, rgb(glowRgb, 0.2));
       wallHalo.addColorStop(0.72, rgb(glowRgb, 0.06));
       wallHalo.addColorStop(1, rgb(glowRgb, 0));
       ctx.fillStyle = wallHalo;
       ctx.beginPath();
       ctx.arc(cx, cy, outerHaloR, 0, Math.PI * 2);
       ctx.fill();
-
-      const nearBounce = ctx.createRadialGradient(cx + 1, cy + 1, 2, cx + 1, cy + 1, 18 * pulse);
-      nearBounce.addColorStop(0, rgb(hotRgb, 0.4));
-      nearBounce.addColorStop(0.5, rgb(glowRgb, 0.22));
-      nearBounce.addColorStop(1, rgb(glowRgb, 0));
-      ctx.fillStyle = nearBounce;
-      ctx.beginPath();
-      ctx.arc(cx + 1, cy + 1, 18 * pulse, 0, Math.PI * 2);
-      ctx.fill();
       ctx.restore();
 
-      // Sombra del aplique
       ctx.fillStyle = "rgba(38, 22, 14, 0.26)";
       ctx.beginPath();
       ctx.ellipse(cx + 2.5, cy + 2.8, 10.6, 11.2, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Base metálica circular con tornillos
       const plateGrad = ctx.createLinearGradient(cx - 10, cy - 11, cx + 10, cy + 11);
       plateGrad.addColorStop(0, "#94a3b8");
       plateGrad.addColorStop(0.45, "#475569");
@@ -1633,57 +1590,30 @@
       ctx.lineWidth = 1;
       ctx.stroke();
 
-      ctx.fillStyle = "#cbd5e1";
-      for (const syOff of [-8.2, 8.2]) {
-        ctx.beginPath();
-        ctx.arc(cx - 1.2, cy - 0.5 + syOff, 0.9, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // Portalámparas roscado
       const collarGrad = ctx.createLinearGradient(cx - 8, cy - 8, cx + 8, cy + 8);
       collarGrad.addColorStop(0, "#cbd5e1");
       collarGrad.addColorStop(0.5, "#64748b");
       collarGrad.addColorStop(1, "#334155");
       ctx.fillStyle = collarGrad;
       ctx.beginPath();
-      ctx.arc(bulbX - 0.8, bulbY - 0.4, 8.4, 0, Math.PI * 2);
+      ctx.arc(bulbX - 0.8, bulbY - 0.4, 8.6, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = "#1e293b";
       ctx.lineWidth = 0.9;
       ctx.stroke();
 
-      ctx.fillStyle = "rgba(15, 23, 42, 0.35)";
-      ctx.beginPath();
-      ctx.arc(bulbX, bulbY, bulbR, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Domo de vidrio translúcido
-      const glassGrad = ctx.createRadialGradient(
-        bulbX - 2.1,
-        bulbY - 2.1,
-        0.8,
-        bulbX,
-        bulbY,
-        bulbR
-      );
-      glassGrad.addColorStop(0, rgb(hotRgb, 0.96));
+      const glassGrad = ctx.createRadialGradient(bulbX - 2.1, bulbY - 2.1, 0.8, bulbX, bulbY, bulbR);
+      glassGrad.addColorStop(0, rgb(hotRgb, 0.98));
       glassGrad.addColorStop(0.32, coreColor);
       glassGrad.addColorStop(0.82, deepColor);
-      glassGrad.addColorStop(1, "rgba(15, 23, 42, 0.48)");
-
-      ctx.save();
-      ctx.globalAlpha = 0.92;
+      glassGrad.addColorStop(1, "rgba(15, 23, 42, 0.5)");
       ctx.fillStyle = glassGrad;
       ctx.beginPath();
       ctx.arc(bulbX, bulbY, bulbR, 0, Math.PI * 2);
       ctx.fill();
-      ctx.restore();
 
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.4)";
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.45)";
       ctx.lineWidth = 0.9;
-      ctx.beginPath();
-      ctx.arc(bulbX, bulbY, bulbR - 0.3, 0, Math.PI * 2);
       ctx.stroke();
 
       const innerCore = ctx.createRadialGradient(bulbX, bulbY + 0.2, 0.2, bulbX, bulbY + 0.2, 4.6);
@@ -1696,67 +1626,50 @@
       ctx.arc(bulbX, bulbY + 0.2, 4.6, 0, Math.PI * 2);
       ctx.fill();
 
-      // Reflejo especular sobre el vidrio
       ctx.save();
       ctx.translate(bulbX - 2.3, bulbY - 2.4);
       ctx.rotate(-0.62);
-      ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+      ctx.fillStyle = "rgba(255, 255, 255, 0.94)";
       ctx.beginPath();
       ctx.ellipse(0, 0, 2.2, 1.05, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
-
-      ctx.fillStyle = "rgba(255, 255, 255, 0.65)";
-      ctx.beginPath();
-      ctx.arc(bulbX + 2.5, bulbY + 2.6, 0.85, 0, Math.PI * 2);
-      ctx.fill();
     }
 
     _drawAwningShadow(ctx, p, tipX, tipY) {
-      if (p <= 0.02) return;
-
+      if (p <= 0.03) return;
       const sunFactor =
         clamp(this.state.luz / 2400, 0.25, 1) * (1 - this.state.rainIntensity * 0.52);
-      const wallAlpha = (0.14 + 0.14 * sunFactor) * smoothstep(0, 0.25, p);
-      const patioAlpha = (0.12 + 0.18 * sunFactor) * smoothstep(0.05, 0.4, p);
-
-      ctx.fillStyle = `rgba(28, 18, 16, ${wallAlpha.toFixed(3)})`;
-      ctx.beginPath();
-      ctx.moveTo(232, 148);
-      ctx.lineTo(258, 142);
-      ctx.lineTo(258, 142 + 94 * p);
-      ctx.lineTo(232, 148 + 70 * p);
-      ctx.closePath();
-      ctx.fill();
+      const patioAlpha = (0.12 + 0.18 * sunFactor) * smoothstep(0.05, 0.35, p);
 
       const floorDrop = 16 * p;
-      const shadowGrad = ctx.createLinearGradient(0, AWNING_START_Y, 0, 448);
+      const shadowGrad = ctx.createLinearGradient(0, RAIL_START_Y, 0, 448);
       shadowGrad.addColorStop(0, `rgba(22, 24, 34, ${(patioAlpha * 0.82).toFixed(3)})`);
-      shadowGrad.addColorStop(0.6, `rgba(28, 22, 26, ${(patioAlpha * 0.6).toFixed(3)})`);
+      shadowGrad.addColorStop(0.6, `rgba(28, 22, 26, ${(patioAlpha * 0.58).toFixed(3)})`);
       shadowGrad.addColorStop(1, `rgba(34, 20, 16, ${(patioAlpha * 0.88).toFixed(3)})`);
 
       ctx.fillStyle = shadowGrad;
       ctx.beginPath();
-      ctx.moveTo(AWNING_START_X, AWNING_START_Y + 12);
-      ctx.lineTo(tipX, tipY + 12);
+      ctx.moveTo(RAIL_START_X, RAIL_START_Y + 14);
+      ctx.lineTo(tipX, tipY + 16);
       ctx.lineTo(tipX - 22, 434 + floorDrop);
-      ctx.lineTo(AWNING_START_X, 410);
+      ctx.lineTo(RAIL_START_X, 410);
       ctx.closePath();
       ctx.fill();
 
-      ctx.fillStyle = `rgba(36, 18, 14, ${(patioAlpha * 0.68).toFixed(3)})`;
+      ctx.fillStyle = `rgba(36, 18, 14, ${(patioAlpha * 0.66).toFixed(3)})`;
       ctx.beginPath();
-      ctx.moveTo(AWNING_START_X, HORIZON_Y + 5);
+      ctx.moveTo(RAIL_START_X, HORIZON_Y + 5);
       ctx.lineTo(tipX - 8, HORIZON_Y + 5);
       ctx.lineTo(tipX - 28, 434 + floorDrop);
-      ctx.lineTo(AWNING_START_X, 412);
+      ctx.lineTo(RAIL_START_X, 412);
       ctx.closePath();
       ctx.fill();
     }
 
     _drawBougainvilleaPots(ctx) {
       this._drawSinglePlanter(ctx, 20, 386, 0.82, false);
-      this._drawSinglePlanter(ctx, 842, 384, 1.05, true);
+      this._drawSinglePlanter(ctx, 856, 386, 1.04, true);
     }
 
     _drawSinglePlanter(ctx, x, y, scale, largeBranch) {
@@ -1783,10 +1696,8 @@
       ctx.closePath();
       ctx.fill();
 
-      // Sombra bajo el labio de la maceta
       ctx.fillStyle = "rgba(52, 22, 12, 0.24)";
       ctx.fillRect(-17.5, -10.5, 35, 3.2);
-
       ctx.fillStyle = rgb(lerpColor([198, 102, 62], [142, 74, 48], rainDark));
       roundRectPath(ctx, -20, -17, 40, 7, 2.5);
       ctx.fill();
@@ -1851,310 +1762,346 @@
       ctx.restore();
     }
 
-    _drawRetractableAwning(ctx, p, tipX, tipY) {
-      this._drawArticulatedArm(ctx, p, tipX, tipY, true);
-      this._drawArticulatedArm(ctx, p, tipX, tipY, false);
+    // ==================== SISTEMA DE RIEL Y CADENA TIPO PORTÓN ====================
+    _drawChainDriveAwningSystem(ctx, p, leadDist) {
+      // 1. Pilar estructural derecho de acero que soporta el riel superior
+      this._drawSupportPillar(ctx);
 
-      if (p > 0.015) {
-        this._drawAwningFabric(ctx, p, tipX, tipY);
-      }
-
-      this._drawCassetteAndRoller(ctx, p);
-    }
-
-    _drawArticulatedArm(ctx, p, tipX, tipY, isBackArm) {
-      const sx = isBackArm ? 250 : 256;
-      const sy = isBackArm ? 140 : 146;
-      const wx = tipX - (isBackArm ? 16 : 8);
-      const wy = tipY + (isBackArm ? 5 : 10);
-
-      const reachX = Math.max(8, wx - sx);
-      const maxSpan = AWNING_MAX_X - 8 - 256;
-      const frac = clamp(reachX / maxSpan, 0, 1);
-
-      const elbowX = sx + reachX * 0.48 + (1 - frac) * 18;
-      const elbowDrop = 12 + Math.sin(frac * Math.PI * 0.85) * 32;
-      const elbowY = lerp(sy, wy, 0.48) + elbowDrop;
-
-      const metalMain = isBackArm ? "#94a3b8" : "#d0d8e2";
-      const metalDark = isBackArm ? "#475569" : "#5e6d80";
-      const metalHi = isBackArm ? "#cbd5e1" : "#f1f5f9";
-
+      // 2. Riel metálico guía superior y cadena de transmisión animada en el sistema de coordenadas del riel
       ctx.save();
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
+      ctx.translate(RAIL_START_X, RAIL_START_Y);
+      ctx.rotate(RAIL_ANGLE);
 
-      ctx.strokeStyle = metalDark;
-      ctx.lineWidth = isBackArm ? 6 : 8.2;
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(elbowX, elbowY);
-      ctx.stroke();
+      // Perfil trasero del riel (profundidad 3D)
+      ctx.fillStyle = "#334155";
+      ctx.fillRect(-4, -9, RAIL_LEN + 8, 4);
 
-      ctx.strokeStyle = metalMain;
-      ctx.lineWidth = isBackArm ? 4 : 5.4;
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(elbowX, elbowY);
-      ctx.stroke();
+      // Cadena metálica continua tipo portón eléctrico (tramo superior + tramo de retorno)
+      const chainOffset = leadDist; // 1:1 con el desplazamiento del carro líder
+      this._drawRollerChain(ctx, chainOffset);
 
-      ctx.strokeStyle = metalDark;
-      ctx.lineWidth = isBackArm ? 5 : 6.8;
-      ctx.beginPath();
-      ctx.moveTo(elbowX, elbowY);
-      ctx.lineTo(wx, wy);
-      ctx.stroke();
+      // Riel frontal de aluminio extruido con ranura para los carros deslizantes
+      const railGrad = ctx.createLinearGradient(0, -3, 0, 8);
+      railGrad.addColorStop(0, "#cbd5e1");
+      railGrad.addColorStop(0.35, "#94a3b8");
+      railGrad.addColorStop(0.55, "#475569");
+      railGrad.addColorStop(1, "#334155");
+      ctx.fillStyle = railGrad;
+      roundRectPath(ctx, -4, -3, RAIL_LEN + 8, 10, 2);
+      ctx.fill();
 
-      ctx.strokeStyle = metalHi;
-      ctx.lineWidth = isBackArm ? 3.2 : 4.2;
-      ctx.beginPath();
-      ctx.moveTo(elbowX, elbowY);
-      ctx.lineTo(wx, wy);
-      ctx.stroke();
+      // Ranura guía oscura del riel donde corren las ruedas
+      ctx.fillStyle = "#1e293b";
+      ctx.fillRect(4, 1.5, RAIL_LEN - 8, 2.8);
 
-      const joints = [
-        [sx, sy, isBackArm ? 3.4 : 4.4],
-        [elbowX, elbowY, isBackArm ? 4.2 : 5.8],
-        [wx, wy, isBackArm ? 3.2 : 4.2],
-      ];
-      for (const [jx, jy, jr] of joints) {
-        ctx.fillStyle = "#334155";
-        ctx.beginPath();
-        ctx.arc(jx, jy, jr, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = "#e2e8f0";
-        ctx.beginPath();
-        ctx.arc(jx, jy, jr * 0.46, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      // Piñón tensor en el extremo derecho (gira exactamente con la cadena)
+      const sprocketAngle = chainOffset / 7.5;
+      this._drawSprocket(ctx, RAIL_LEN - 6, -7, 8.5, sprocketAngle);
+
+      // Lona deslizable acoplada a carros con rodamientos sobre el riel
+      this._drawSlidingCanopy(ctx, p, leadDist);
+
+      // Piñón motriz izquierdo (gira en sincronía exacta) y carcasa del motor
+      this._drawSprocket(ctx, 6, -7, 9.5, sprocketAngle);
+      this._drawWallMotorHousing(ctx);
+
       ctx.restore();
     }
 
-    _drawAwningFabric(ctx, p, tipX, tipY) {
-      const startTopX = AWNING_START_X;
-      const startTopY = AWNING_START_Y - 5;
-      const startBotX = AWNING_START_X;
-      const startBotY = AWNING_START_Y + 8;
+    _drawSupportPillar(ctx) {
+      const px = RAIL_END_X - 4;
+      const topY = RAIL_END_Y - 12;
+      const botY = 404;
 
-      const endTopX = tipX;
-      const endTopY = tipY - 5;
-      const endBotX = tipX;
-      const endBotY = tipY + 8;
-      const midX = (startTopX + endTopX) * 0.5;
-      const sag = p * 3.5;
-
-      // Cara inferior visible con ligero espesor arquitectónico
-      ctx.fillStyle = "rgba(18, 32, 56, 0.42)";
+      // Sombra del pilar estructural en el piso
+      ctx.fillStyle = "rgba(38, 18, 12, 0.28)";
       ctx.beginPath();
-      ctx.moveTo(startBotX, startBotY);
-      ctx.quadraticCurveTo(midX, (startBotY + endBotY) * 0.5 + sag + 2, endBotX, endBotY + 1.5);
-      ctx.lineTo(endBotX - 2, endBotY - 1);
-      ctx.lineTo(startBotX, startBotY - 2);
-      ctx.closePath();
+      ctx.ellipse(px - 14, botY + 2, 26, 6.5, -0.05, 0, Math.PI * 2);
       ctx.fill();
 
-      // Polígono principal de la lona con ligera tensión catenaria
+      // Placa base de acero anclada al patio
+      ctx.fillStyle = "#334155";
+      roundRectPath(ctx, px - 14, botY - 8, 28, 10, 2);
+      ctx.fill();
+      ctx.fillStyle = "#94a3b8";
+      ctx.beginPath();
+      ctx.arc(px - 9, botY - 3, 1.5, 0, Math.PI * 2);
+      ctx.arc(px + 9, botY - 3, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Columna cuadrada de acero estructural antracita
+      const colGrad = ctx.createLinearGradient(px - 6, 0, px + 7, 0);
+      colGrad.addColorStop(0, "#1e293b");
+      colGrad.addColorStop(0.35, "#475569");
+      colGrad.addColorStop(0.65, "#64748b");
+      colGrad.addColorStop(1, "#1e293b");
+      ctx.fillStyle = colGrad;
+      ctx.fillRect(px - 6, topY, 12, botY - topY - 6);
+
+      // Cartela/escuadra de refuerzo superior
+      ctx.fillStyle = "#334155";
+      ctx.beginPath();
+      ctx.moveTo(px - 6, topY + 14);
+      ctx.lineTo(px - 22, topY + 14);
+      ctx.lineTo(px - 6, topY + 32);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    _drawSprocket(ctx, cx, cy, radius, angle) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(angle);
+
+      const teeth = 10;
+      ctx.fillStyle = "#475569";
+      ctx.strokeStyle = "#1e293b";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let i = 0; i < teeth * 2; i++) {
+        const a = (i * Math.PI) / teeth;
+        const r = i % 2 === 0 ? radius + 2.2 : radius - 0.8;
+        const x = Math.cos(a) * r;
+        const y = Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Disco metálico central con pernos giratorios visibles
+      ctx.fillStyle = "#94a3b8";
+      ctx.beginPath();
+      ctx.arc(0, 0, radius * 0.62, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#1e293b";
+      for (let k = 0; k < 3; k++) {
+        const a = (k * Math.PI * 2) / 3;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * radius * 0.34, Math.sin(a) * radius * 0.34, 1.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = "#e2e8f0";
+      ctx.beginPath();
+      ctx.arc(0, 0, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    _drawRollerChain(ctx, chainOffset) {
+      const pitch = 9;
+      const startX = 8;
+      const endX = RAIL_LEN - 8;
+      const topY = -14.5; // Tramo superior (arrastra el carro hacia la derecha al extender)
+      const botY = -5.5;  // Tramo de retorno
+
+      // Guías oscuras base de la cadena
+      ctx.strokeStyle = "#1e293b";
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(startX, topY);
+      ctx.lineTo(endX, topY);
+      ctx.moveTo(startX, botY);
+      ctx.lineTo(endX, botY);
+      ctx.stroke();
+
+      // Eslabones individuales del tramo superior (se mueven +chainOffset)
+      const offTop = ((chainOffset % pitch) + pitch) % pitch;
+      for (let x = startX + offTop; x < endX - 2; x += pitch) {
+        // Placa del eslabón
+        ctx.fillStyle = "#334155";
+        roundRectPath(ctx, x - 3.6, topY - 2.1, 7.2, 4.2, 1.8);
+        ctx.fill();
+        ctx.strokeStyle = "#94a3b8";
+        ctx.lineWidth = 0.65;
+        ctx.stroke();
+
+        // Perno / rodillo brillante
+        ctx.fillStyle = "#e2e8f0";
+        ctx.beginPath();
+        ctx.arc(x - 1.8, topY, 0.95, 0, Math.PI * 2);
+        ctx.arc(x + 1.8, topY, 0.95, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Eslabones individuales del tramo inferior de retorno (se mueven en sentido contrario -chainOffset)
+      const offBot = (((-chainOffset) % pitch) + pitch) % pitch;
+      for (let x = startX + offBot; x < endX - 2; x += pitch) {
+        ctx.fillStyle = "#475569";
+        roundRectPath(ctx, x - 3.2, botY - 1.7, 6.4, 3.4, 1.4);
+        ctx.fill();
+        ctx.fillStyle = "#cbd5e1";
+        ctx.beginPath();
+        ctx.arc(x, botY, 0.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    _drawSlidingCanopy(ctx, p, leadDist) {
+      const startX = 12;
+      const span = Math.max(14, leadDist - startX);
+      const segCount = CARRIER_COUNT - 1;
+      const segW = span / segCount;
+
+      // Altura de pliegue tipo pérgola corrediza: al estar recogido cuelga en pliegues suaves;
+      // al extenderse a 100%, se tensa casi plano y limpio sobre la ropa
+      const pleatDrop = lerp(18, 2.5, smoothstep(0.15, 0.95, p));
+      const canopyTopY = 6;
+      const canopyBaseY = 17;
+
+      // Cuerpo continuo de la lona corrediza con pliegues entre carros
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(startTopX, startTopY);
-      ctx.quadraticCurveTo(midX, (startTopY + endTopY) * 0.5 + sag, endTopX, endTopY);
-      ctx.lineTo(endBotX, endBotY);
-      ctx.quadraticCurveTo(midX, (startBotY + endBotY) * 0.5 + sag, startBotX, startBotY);
+      ctx.moveTo(startX, canopyTopY);
+      ctx.lineTo(leadDist, canopyTopY);
+      ctx.lineTo(leadDist, canopyBaseY);
+      for (let i = segCount - 1; i >= 0; i--) {
+        const x1 = startX + (i + 1) * segW;
+        const x0 = startX + i * segW;
+        const midX = (x0 + x1) * 0.5;
+        ctx.quadraticCurveTo(midX, canopyBaseY + pleatDrop, x0, canopyBaseY);
+      }
       ctx.closePath();
       ctx.clip();
 
-      ctx.fillStyle = "#f2efe8";
-      ctx.fillRect(
-        startTopX - 4,
-        startTopY - 4,
-        endTopX - startTopX + 12,
-        endBotY - startTopY + 18
-      );
+      // Fondo crema arquitectónico
+      ctx.fillStyle = "#f4f1ea";
+      ctx.fillRect(startX - 2, canopyTopY - 2, span + 6, canopyBaseY + pleatDrop + 8);
 
-      // Rayas azul marino arquitectónico + costura fina entre franjas
+      // Franjas azul marino arquitectónico que se deslizan solidarias con el carro líder
       const stripeW = 24;
-      const span = endTopX - startTopX;
       for (let dist = 0; dist <= span + stripeW * 2; dist += stripeW * 2) {
-        const xFront = endTopX - dist;
+        const xFront = leadDist - dist;
         const xBack = xFront - stripeW;
+        ctx.fillStyle = "#1c3b63";
+        ctx.fillRect(xBack, canopyTopY - 2, stripeW, canopyBaseY + pleatDrop + 10);
 
-        ctx.fillStyle = "#1d3a5f";
-        ctx.beginPath();
-        ctx.moveTo(xBack + 5, startTopY - 2);
-        ctx.lineTo(xFront + 5, startTopY - 2);
-        ctx.lineTo(xFront - 5, endBotY + 6);
-        ctx.lineTo(xBack - 5, endBotY + 6);
-        ctx.closePath();
-        ctx.fill();
-
-        // Línea de costura sutil
         ctx.strokeStyle = "rgba(15, 23, 42, 0.16)";
         ctx.lineWidth = 0.8;
         ctx.beginPath();
-        ctx.moveTo(xFront + 5, startTopY - 2);
-        ctx.lineTo(xFront - 5, endBotY + 6);
+        ctx.moveTo(xFront, canopyTopY);
+        ctx.lineTo(xFront, canopyBaseY + pleatDrop + 4);
         ctx.stroke();
       }
 
+      // Micro-trama de lona tejida
       if (this.textures.canvasWeave) {
         ctx.fillStyle = this.textures.canvasWeave;
-        ctx.fillRect(
-          startTopX - 4,
-          startTopY - 4,
-          span + 12,
-          endBotY - startTopY + 18
-        );
+        ctx.fillRect(startX - 2, canopyTopY - 2, span + 6, canopyBaseY + pleatDrop + 8);
       }
 
-      const fabricShade = ctx.createLinearGradient(0, startTopY, 0, endBotY + 4);
-      fabricShade.addColorStop(0, "rgba(255, 252, 244, 0.22)");
-      fabricShade.addColorStop(0.5, "rgba(15, 23, 42, 0.03)");
-      fabricShade.addColorStop(1, "rgba(15, 23, 42, 0.26)");
-      ctx.fillStyle = fabricShade;
-      ctx.fillRect(
-        startTopX - 4,
-        startTopY - 4,
-        span + 12,
-        endBotY - startTopY + 18
-      );
+      // Sombreado de volumen sobre cada pliegue
+      for (let i = 0; i < segCount; i++) {
+        const x0 = startX + i * segW;
+        const g = ctx.createLinearGradient(x0, canopyTopY, x0 + segW, canopyTopY);
+        g.addColorStop(0, "rgba(15, 23, 42, 0.16)");
+        g.addColorStop(0.5, "rgba(255, 255, 255, 0.08)");
+        g.addColorStop(1, "rgba(15, 23, 42, 0.18)");
+        ctx.fillStyle = g;
+        ctx.fillRect(x0, canopyTopY, segW, canopyBaseY + pleatDrop + 6);
+      }
+
+      // Sombra inferior y brillo superior del borde
+      const vShade = ctx.createLinearGradient(0, canopyTopY, 0, canopyBaseY + pleatDrop);
+      vShade.addColorStop(0, "rgba(255, 252, 245, 0.24)");
+      vShade.addColorStop(0.5, "rgba(15, 23, 42, 0.02)");
+      vShade.addColorStop(1, "rgba(15, 23, 42, 0.26)");
+      ctx.fillStyle = vShade;
+      ctx.fillRect(startX - 2, canopyTopY - 2, span + 6, canopyBaseY + pleatDrop + 8);
       ctx.restore();
 
-      // Faldón festoneado con ligero movimiento por viento
-      const valanceW = Math.min(36, 8 + p * 28);
-      const valanceH = 16;
-      const vx0 = endBotX - valanceW;
-      const vy0 = endBotY;
-      const scallopCount = 3;
-      const stepW = valanceW / scallopCount;
-      const flutter = Math.sin(this.elapsed * 3.1) * (0.6 + this.state.rainIntensity * 1.4);
-
-      ctx.save();
+      // Ribete inferior limpio de la lona
+      ctx.strokeStyle = "rgba(248, 250, 252, 0.9)";
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
-      ctx.moveTo(vx0, vy0 - 1);
-      ctx.lineTo(endBotX, vy0 - 1);
-      ctx.lineTo(endBotX + flutter * 0.4, vy0 + valanceH - 4);
-      for (let i = scallopCount - 1; i >= 0; i--) {
-        const sx1 = vx0 + (i + 1) * stepW + flutter * 0.4;
-        const sx0 = vx0 + i * stepW + flutter * 0.25;
-        const smid = (sx0 + sx1) * 0.5;
-        ctx.quadraticCurveTo(smid, vy0 + valanceH + 4, sx0, vy0 + valanceH - 4);
-      }
-      ctx.closePath();
-      ctx.clip();
-
-      for (let i = 0; i < scallopCount; i++) {
-        const sx = vx0 + i * stepW;
-        ctx.fillStyle = i % 2 === 0 ? "#183152" : "#f2efe8";
-        ctx.fillRect(sx - 2, vy0 - 2, stepW + 4, valanceH + 10);
-      }
-      ctx.fillStyle = "rgba(15, 23, 42, 0.16)";
-      ctx.fillRect(vx0 - 2, vy0 - 1, valanceW + 4, 5);
-      ctx.restore();
-
-      ctx.strokeStyle = "#f8f7f3";
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(vx0 + flutter * 0.25, vy0 + valanceH - 4);
-      for (let i = 0; i < scallopCount; i++) {
-        const sx0 = vx0 + i * stepW + flutter * 0.25;
-        const sx1 = vx0 + (i + 1) * stepW + flutter * 0.4;
-        const smid = (sx0 + sx1) * 0.5;
-        ctx.quadraticCurveTo(smid, vy0 + valanceH + 4, sx1, vy0 + valanceH - 4);
+      ctx.moveTo(startX, canopyBaseY);
+      for (let i = 0; i < segCount; i++) {
+        const x0 = startX + i * segW;
+        const x1 = x0 + segW;
+        ctx.quadraticCurveTo((x0 + x1) * 0.5, canopyBaseY + pleatDrop, x1, canopyBaseY);
       }
       ctx.stroke();
 
-      // Barra frontal de aluminio lacado
-      const barGrad = ctx.createLinearGradient(endBotX - 9, endTopY - 1, endBotX + 4, endTopY + 14);
-      barGrad.addColorStop(0, "#ffffff");
-      barGrad.addColorStop(0.55, "#e2e8f0");
-      barGrad.addColorStop(1, "#94a3b8");
-      ctx.fillStyle = barGrad;
-      roundRectPath(ctx, endBotX - 9, endTopY - 1, 13, 15, 4);
+      // Carritos intermedios deslizables con rodamientos dentro del riel
+      for (let i = 0; i < segCount; i++) {
+        const cx = startX + i * segW;
+        ctx.fillStyle = "#334155";
+        ctx.fillRect(cx - 2.5, 1, 5, 7);
+        ctx.fillStyle = "#e2e8f0";
+        ctx.beginPath();
+        ctx.arc(cx, 2.8, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // CARRO LÍDER MOTORIZADO (enganchado directamente a la cadena superior como en un portón)
+      // Brazo de acople cadena -> carro líder
+      ctx.fillStyle = "#b45309";
+      roundRectPath(ctx, leadDist - 4.5, -16.5, 9, 14, 1.8);
       ctx.fill();
-      ctx.strokeStyle = "#64748b";
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = "#78350f";
+      ctx.lineWidth = 0.9;
       ctx.stroke();
+
+      // Cuerpo del carro líder con doble rodamiento
+      const carGrad = ctx.createLinearGradient(leadDist - 9, -2, leadDist + 9, 14);
+      carGrad.addColorStop(0, "#f8fafc");
+      carGrad.addColorStop(0.5, "#cbd5e1");
+      carGrad.addColorStop(1, "#64748b");
+      ctx.fillStyle = carGrad;
+      roundRectPath(ctx, leadDist - 9, -2, 18, 14, 3);
+      ctx.fill();
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+
+      // Dos ruedas/rodamientos metálicos visibles en la ranura del riel
+      for (const rxOff of [-4.5, 4.5]) {
+        ctx.fillStyle = "#1e293b";
+        ctx.beginPath();
+        ctx.arc(leadDist + rxOff, 2.8, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#f1f5f9";
+        ctx.beginPath();
+        ctx.arc(leadDist + rxOff, 2.8, 1.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
-    _drawCassetteAndRoller(ctx, p) {
-      const cx = CASSETTE_X;
-      const cy = CASSETTE_Y;
-      const cw = 32;
-      const ch = 34;
-
-      // Sombra de contacto del cassette en la fachada
-      ctx.fillStyle = "rgba(42, 24, 14, 0.22)";
-      roundRectPath(ctx, cx + 2, cy + 4, cw, ch, 7);
+    _drawWallMotorHousing(ctx) {
+      // Caja compacta del motorreductor / transmisión montada a la pared
+      ctx.fillStyle = "rgba(28, 18, 12, 0.26)";
+      roundRectPath(ctx, -20, -16, 24, 30, 5);
       ctx.fill();
 
-      // Soportes de montaje con pernos
-      ctx.fillStyle = "#526071";
-      ctx.fillRect(cx - 5, cy + 5, 7, 24);
-      ctx.fillStyle = "#cbd5e1";
-      ctx.beginPath();
-      ctx.arc(cx - 2, cy + 10, 1.2, 0, Math.PI * 2);
-      ctx.arc(cx - 2, cy + 24, 1.2, 0, Math.PI * 2);
+      const mGrad = ctx.createLinearGradient(-22, -18, 2, 12);
+      mGrad.addColorStop(0, "#475569");
+      mGrad.addColorStop(0.5, "#334155");
+      mGrad.addColorStop(1, "#1e293b");
+      ctx.fillStyle = mGrad;
+      roundRectPath(ctx, -22, -18, 22, 30, 5);
       ctx.fill();
-
-      // Caja/cassette de aluminio lacado
-      const boxGrad = ctx.createLinearGradient(cx, cy, cx + cw, cy + ch);
-      boxGrad.addColorStop(0, "#ffffff");
-      boxGrad.addColorStop(0.6, "#eef2f6");
-      boxGrad.addColorStop(1, "#cbd5e1");
-      ctx.fillStyle = boxGrad;
-      roundRectPath(ctx, cx, cy, cw, ch, 7);
-      ctx.fill();
-
-      ctx.strokeStyle = "#8896a8";
-      ctx.lineWidth = 1.3;
+      ctx.strokeStyle = "#0f172a";
+      ctx.lineWidth = 1.2;
       ctx.stroke();
 
-      // Abertura de salida de la lona
-      ctx.fillStyle = "#334155";
-      roundRectPath(ctx, cx + cw - 7, cy + 7, 7, 16, 2);
-      ctx.fill();
-
-      // Rodillo giratorio visible
-      const rx = cx + 13;
-      const ry = cy + 17;
-      const rollRadius = 8.5 - p * 2.2;
-
-      ctx.fillStyle = "#1e293b";
-      ctx.beginPath();
-      ctx.arc(rx, ry, 10.5, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = "#1d3a5f";
-      ctx.beginPath();
-      ctx.arc(rx, ry, Math.max(4.5, rollRadius), 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.save();
-      ctx.translate(rx, ry);
-      ctx.rotate(this.rollerAngle);
-
-      ctx.strokeStyle = "#f8fafc";
-      ctx.lineWidth = 1.7;
-      for (let i = 0; i < 4; i++) {
-        const a = (i * Math.PI) / 2;
+      // Ranuras de ventilación del motor
+      ctx.strokeStyle = "#94a3b8";
+      ctx.lineWidth = 1;
+      for (let vy = -10; vy <= 4; vy += 4.5) {
         ctx.beginPath();
-        ctx.moveTo(Math.cos(a) * 2.2, Math.sin(a) * 2.2);
-        ctx.lineTo(
-          Math.cos(a) * Math.max(4.4, rollRadius - 0.5),
-          Math.sin(a) * Math.max(4.4, rollRadius - 0.5)
-        );
+        ctx.moveTo(-17, vy);
+        ctx.lineTo(-6, vy);
         ctx.stroke();
       }
 
-      ctx.fillStyle = "#cbd5e1";
+      // Pequeño piloto de actividad del motor en la carcasa
+      ctx.fillStyle = this.target.motorMoviendo ? "#38bdf8" : "#64748b";
       ctx.beginPath();
-      ctx.arc(0, 0, 3.2, 0, Math.PI * 2);
+      ctx.arc(-11, -13.5, 1.8, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = "#475569";
-      ctx.beginPath();
-      ctx.arc(0, 0, 1.3, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
     }
 
     _drawRainAndSplashes(ctx) {
@@ -2176,8 +2123,8 @@
           const dx = (d.vx / speedMag) * d.len;
           const dy = (d.vy / speedMag) * d.len;
 
-          ctx.lineWidth = d.depth > 0.8 ? 1.4 : 0.95;
-          ctx.strokeStyle = `rgba(216, 236, 252, ${(d.alpha * rain).toFixed(3)})`;
+          ctx.lineWidth = d.depth > 0.8 ? 1.45 : 0.95;
+          ctx.strokeStyle = `rgba(218, 238, 255, ${(d.alpha * rain).toFixed(3)})`;
           ctx.beginPath();
           ctx.moveTo(d.x - dx, d.y - dy);
           ctx.lineTo(d.x, d.y);
@@ -2186,16 +2133,15 @@
         ctx.restore();
       }
 
-      // Escurrimiento de gotas desde el borde del toldo
       for (const dr of this.edgeDrips) {
-        ctx.fillStyle = "rgba(214, 238, 255, 0.78)";
+        ctx.fillStyle = "rgba(216, 240, 255, 0.8)";
         ctx.beginPath();
-        ctx.ellipse(dr.x, dr.y, 1.4, 3.2, 0.12, 0, Math.PI * 2);
+        ctx.ellipse(dr.x, dr.y, 1.4, 3.3, 0.12, 0, Math.PI * 2);
         ctx.fill();
       }
 
       for (const sp of this.splashes) {
-        const alpha = (1 - sp.life / sp.maxLife) * 0.82;
+        const alpha = (1 - sp.life / sp.maxLife) * 0.85;
         ctx.fillStyle = `rgba(226, 244, 255, ${alpha.toFixed(3)})`;
         ctx.beginPath();
         ctx.arc(sp.x, sp.y, sp.size, 0, Math.PI * 2);
@@ -2203,7 +2149,7 @@
       }
 
       for (const rg of this.rings) {
-        const alpha = (1 - rg.life / rg.maxLife) * 0.5;
+        const alpha = (1 - rg.life / rg.maxLife) * 0.52;
         ctx.strokeStyle = `rgba(218, 240, 255, ${alpha.toFixed(3)})`;
         ctx.lineWidth = 1.05;
         ctx.beginPath();

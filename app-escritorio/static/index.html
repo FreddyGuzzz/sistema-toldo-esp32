@@ -218,6 +218,10 @@
               <span class="section-tag tag-edit">Modificable</span>
             </div>
 
+            <div class="manual-notice hidden" id="manual-rules-notice">
+              Modo manual activo: pulsa <strong>Modo automático</strong> para que el toldo siga estas reglas.
+            </div>
+
             <div class="settings-list">
               <div class="setting-row">
                 <div class="setting-info">
@@ -331,27 +335,25 @@
         </div>
       </section>
 
-      <!-- 2 gráficas (solo pantalla; en impresión se reemplaza por reporte claro sin gráficas) -->
-      <section class="charts-row no-print">
+      <!-- Gráfica principal a ancho completo (sin gráfica de pastel) -->
+      <section class="chart-full-wrap no-print">
         <article class="surface chart-panel">
-          <div class="chart-head">
-            <h3>Temperatura y luz en momentos clave</h3>
-            <p>Línea terracota: temperatura (°C). Línea azul: luz solar. Franjas azules: lluvia.</p>
+          <div class="chart-head-row">
+            <div class="chart-head">
+              <h3>Comportamiento del clima y respuesta del toldo</h3>
+              <p>Muestra cada evento relevante y cómo respondió el toldo ante lluvia, sol o cambios de temperatura y humedad.</p>
+            </div>
+            <div class="chart-legend-inline" aria-label="Leyenda de la gráfica">
+              <span class="leg-item"><i class="leg-swatch sw-temp"></i>Temperatura (°C)</span>
+              <span class="leg-item"><i class="leg-swatch sw-luz"></i>Luz solar</span>
+              <span class="leg-item"><i class="leg-swatch sw-hum"></i>Humedad (%)</span>
+              <span class="leg-item"><i class="leg-swatch sw-rain"></i>Lluvia</span>
+              <span class="leg-item"><i class="leg-swatch sw-awning"></i>Toldo extendido</span>
+            </div>
           </div>
-          <div class="chart-box">
+          <div class="chart-box chart-box-lg">
             <canvas id="chart-timeseries"></canvas>
             <div class="chart-tooltip hidden" id="chart-tooltip"></div>
-          </div>
-        </article>
-
-        <article class="surface chart-panel">
-          <div class="chart-head">
-            <h3>Distribución del clima</h3>
-            <p>Porcentaje del tiempo en clima normal, sol o calor fuerte y lluvia o humedad alta.</p>
-          </div>
-          <div class="donut-box">
-            <canvas id="chart-donut"></canvas>
-            <div class="donut-legend" id="donut-legend"></div>
           </div>
         </article>
       </section>
