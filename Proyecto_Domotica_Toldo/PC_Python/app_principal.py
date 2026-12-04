@@ -1,3 +1,4 @@
+import os
 import tkinter as tk
 from tkinter import ttk, messagebox
 import mysql.connector
@@ -6,12 +7,27 @@ from datetime import datetime, timedelta
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
-IP_ESP32 = "http://192.168.100.31"
+IP_ESP32_DEFAULT = "http://172.16.0.100"
+
+
+def cargar_password_db():
+    env_pw = os.environ.get("TOLDO_DB_PASSWORD")
+    if env_pw is not None:
+        return env_pw
+    ruta_env = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env.local")
+    if os.path.isfile(ruta_env):
+        with open(ruta_env, "r", encoding="utf-8-sig") as f:
+            for linea in f:
+                linea = linea.strip()
+                if linea.startswith("TOLDO_DB_PASSWORD="):
+                    return linea.split("=", 1)[1].strip()
+    return "ITSON"
+
 
 DB_CONFIG = {
     "host": "localhost",
     "user": "root",
-    "password": "ITSON",
+    "password": cargar_password_db(),
     "database": "domotica_toldo"
 }
 
@@ -19,14 +35,32 @@ class AplicacionToldo:
     def __init__(self, root):
         self.root = root
         self.root.title("Subsistema Principal - Control y Monitoreo de Toldo (ITSON)")
-        self.root.geometry("1050x680")
+        self.root.geometry("1050x700")
+        self.ip_esp32 = IP_ESP32_DEFAULT
         self.ultimo_id_mostrado = 0
 
         self.crear_interfaz()
         self.cargar_config_esp32()
         self.monitorear_bd()
 
+    def obtener_url_esp32(self):
+        raw = self.ent_ip.get().strip().rstrip("/")
+        if raw and not raw.startswith("http://") and not raw.startswith("https://"):
+            raw = "http://" + raw
+        self.ip_esp32 = raw or IP_ESP32_DEFAULT
+        return self.ip_esp32
+
     def crear_interfaz(self):
+        barra_ip = ttk.Frame(self.root)
+        barra_ip.pack(fill="x", padx=12, pady=(8, 0))
+        ttk.Label(barra_ip, text="Dirección IP del ESP32:", font=("Arial", 9, "bold")).pack(side="left", padx=(0, 6))
+        self.ent_ip = ttk.Entry(barra_ip, width=28)
+        self.ent_ip.insert(0, self.ip_esp32)
+        self.ent_ip.pack(side="left", padx=(0, 6))
+        ttk.Button(barra_ip, text="Conectar / Leer ESP32", command=lambda: self.cargar_config_esp32(True)).pack(side="left")
+        self.lbl_conn_esp = ttk.Label(barra_ip, text="Esperando conexión con ESP32...", foreground="#475569")
+        self.lbl_conn_esp.pack(side="left", padx=12)
+
         notebook = ttk.Notebook(self.root)
         notebook.pack(fill="both", expand=True, padx=10, pady=10)
 
@@ -119,19 +153,26 @@ class AplicacionToldo:
         self.canvas_plot = FigureCanvasTkAgg(self.fig, master=tab_stats)
         self.canvas_plot.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=5)
 
-    def cargar_config_esp32(self):
+    def cargar_config_esp32(self, notificar=False):
+        url = self.obtener_url_esp32()
         try:
-            r = requests.get(f"{IP_ESP32}/api/estado", timeout=2)
+            r = requests.get(f"{url}/api/estado", timeout=2)
             if r.status_code == 200:
                 cfg = r.json()["config"]
                 self.ent_luz.delete(0, tk.END); self.ent_luz.insert(0, cfg["umbral_luz"])
                 self.ent_lluvia.delete(0, tk.END); self.ent_lluvia.insert(0, cfg["umbral_lluvia"])
                 self.ent_hum.delete(0, tk.END); self.ent_hum.insert(0, cfg["umbral_humedad"])
                 self.ent_dur.delete(0, tk.END); self.ent_dur.insert(0, cfg["duracion_recorrido"])
-        except Exception:
-            pass
+                self.lbl_conn_esp.config(text=f"ESP32 conectado ({url})", foreground="#15803d")
+                if notificar:
+                    messagebox.showinfo("Conectado", f"Lectura exitosa desde {url}")
+        except Exception as e:
+            self.lbl_conn_esp.config(text=f"Sin respuesta en {url}", foreground="#b91c1c")
+            if notificar:
+                messagebox.showwarning("Sin conexión", f"No se pudo conectar a {url}:\n{e}")
 
     def enviar_config_esp32(self):
+        url = self.obtener_url_esp32()
         try:
             payload = {
                 "umbral_luz": self.ent_luz.get(),
@@ -139,7 +180,7 @@ class AplicacionToldo:
                 "umbral_humedad": self.ent_hum.get(),
                 "duracion_recorrido": self.ent_dur.get()
             }
-            r = requests.post(f"{IP_ESP32}/api/config", data=payload, timeout=2)
+            r = requests.post(f"{url}/api/config", data=payload, timeout=2)
             if r.status_code == 200:
                 conexion = mysql.connector.connect(**DB_CONFIG)
                 cur = conexion.cursor()
@@ -149,13 +190,15 @@ class AplicacionToldo:
                 )
                 conexion.commit()
                 cur.close(); conexion.close()
-                messagebox.showinfo("Éxito", "Parámetros actualizados en el ESP32.")
+                self.lbl_conn_esp.config(text=f"ESP32 conectado ({url})", foreground="#15803d")
+                messagebox.showinfo("Éxito", "Parámetros actualizados en el ESP32 y guardados en MySQL.")
         except Exception as e:
             messagebox.showerror("Error de conexión", f"No se pudo contactar al ESP32:\n{e}")
 
     def enviar_accion(self, accion):
+        url = self.obtener_url_esp32()
         try:
-            requests.post(f"{IP_ESP32}/api/config", data={"accion": accion}, timeout=2)
+            requests.post(f"{url}/api/config", data={"accion": accion}, timeout=2)
         except Exception as e:
             messagebox.showerror("Error", f"No se pudo enviar comando:\n{e}")
 

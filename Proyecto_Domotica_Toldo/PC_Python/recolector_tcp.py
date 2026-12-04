@@ -1,3 +1,4 @@
+import os
 import socket
 import json
 import mysql.connector
@@ -5,10 +6,25 @@ import mysql.connector
 HOST_TCP = "0.0.0.0"
 PUERTO_TCP = 5000
 
+
+def cargar_password_db():
+    env_pw = os.environ.get("TOLDO_DB_PASSWORD")
+    if env_pw is not None:
+        return env_pw
+    ruta_env = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env.local")
+    if os.path.isfile(ruta_env):
+        with open(ruta_env, "r", encoding="utf-8-sig") as f:
+            for linea in f:
+                linea = linea.strip()
+                if linea.startswith("TOLDO_DB_PASSWORD="):
+                    return linea.split("=", 1)[1].strip()
+    return "ITSON"
+
+
 DB_CONFIG = {
     "host": "localhost",
     "user": "root",
-    "password": "ITSON",
+    "password": cargar_password_db(),
     "database": "domotica_toldo"
 }
 
