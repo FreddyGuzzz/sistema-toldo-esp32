@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
-IP_ESP32_DEFAULT = "http://172.16.0.100"
+IP_ESP32_DEFAULT = "http://10.175.6.49"
 
 
 def cargar_password_db():
