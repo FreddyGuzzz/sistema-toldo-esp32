@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Control de Toldo Inteligente</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231f4e79'/%3E%3Cpath d='M5 12h22l-2 7H7z' fill='%23ffffff'/%3E%3Cpath d='M8 23h16' stroke='%2393c5fd' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -57,115 +58,42 @@
     <section id="tab-panel" class="tab-content active">
       <div class="dashboard-grid">
 
-        <!-- COLUMNA IZQUIERDA: Escena compacta + Control del toldo + Simulador separado -->
-        <div class="col-stack">
-          <!-- Tarjeta 1: Vista del patio (solo visualización, tamaño compacto) -->
-          <section class="surface scene-card">
-            <div class="canvas-stage" id="canvas-stage">
-              <canvas id="escena-toldo" aria-label="Animación en tiempo real del toldo cubriendo ropa tendida"></canvas>
-            </div>
+        <!-- COLUMNA IZQUIERDA: Escena protagonista + estado + 3 controles directos -->
+        <section class="surface scene-card">
+          <div class="canvas-stage" id="canvas-stage">
+            <canvas id="escena-toldo" aria-label="Animación en tiempo real del toldo cubriendo ropa tendida"></canvas>
+          </div>
 
-            <div class="status-bar">
-              <div class="status-main">
-                <span class="status-dot" id="status-dot" aria-hidden="true"></span>
-                <div class="status-copy">
-                  <div class="status-title" id="status-headline">Toldo recogido: la ropa está al aire libre</div>
-                  <div class="status-sub" id="status-reason">Clima tranquilo: el toldo permanece recogido</div>
-                </div>
-              </div>
-              <div class="status-right">
-                <span class="mode-badge" id="status-mode-badge">Automático</span>
-                <span class="pct-text" id="status-pct">0%</span>
+          <div class="status-bar">
+            <div class="status-main">
+              <span class="status-dot" id="status-dot" aria-hidden="true"></span>
+              <div class="status-copy">
+                <div class="status-title" id="status-headline">Toldo recogido: la ropa está al aire libre</div>
+                <div class="status-sub" id="status-reason">Clima tranquilo: el toldo permanece recogido</div>
               </div>
             </div>
-            <div class="progress-rail">
-              <div class="progress-bar" id="stage-progress-fill" style="width: 0%;"></div>
+            <div class="status-right">
+              <span class="mode-badge" id="status-mode-badge">Automático</span>
+              <span class="pct-text" id="status-pct">0%</span>
             </div>
-          </section>
+          </div>
+          <div class="progress-rail">
+            <div class="progress-bar" id="stage-progress-fill" style="width: 0%;"></div>
+          </div>
 
-          <!-- Tarjeta 2: Control directo del toldo (sección propia) -->
-          <section class="surface block-card no-print">
-            <div class="card-head">
-              <div>
-                <h2>Control del toldo</h2>
-                <p class="card-sub">Mueve el toldo manualmente o deja que responda solo según el clima.</p>
-              </div>
-              <span class="section-tag">Acción directa</span>
-            </div>
-            <div class="action-buttons">
-              <button type="button" class="btn btn-default" id="btn-extender">Extender toldo</button>
-              <button type="button" class="btn btn-default" id="btn-retraer">Recoger toldo</button>
-              <button type="button" class="btn btn-auto" id="btn-auto">Modo automático</button>
-            </div>
-          </section>
+          <div class="scene-actions no-print">
+            <button type="button" class="btn btn-default" id="btn-extender">Extender toldo</button>
+            <button type="button" class="btn btn-default" id="btn-retraer">Recoger toldo</button>
+            <button type="button" class="btn btn-auto" id="btn-auto">Modo automático</button>
+          </div>
+        </section>
 
-          <!-- Tarjeta 3: Simulador de clima (sección editable claramente separada) -->
-          <section class="surface block-card editable-card no-print" id="sim-lab">
-            <div class="card-head">
-              <div>
-                <h2>Simulador de clima</h2>
-                <p class="card-sub">Modifica las condiciones ambientales para probar cómo reacciona el sistema.</p>
-              </div>
-              <span class="section-tag tag-edit">Modificable</span>
-            </div>
-
-            <div class="sim-scenarios">
-              <span class="micro-label">Escenarios</span>
-              <div class="sim-btns">
-                <button type="button" class="sim-btn" id="btn-esc-estable">Normal</button>
-                <button type="button" class="sim-btn" id="btn-esc-sol">Sol y calor</button>
-                <button type="button" class="sim-btn sim-btn-rain" id="btn-esc-gota">1 gota</button>
-                <button type="button" class="sim-btn sim-btn-rain" id="btn-esc-llovizna">Llovizna</button>
-                <button type="button" class="sim-btn sim-btn-rain" id="btn-esc-lluvia">Lluvia fuerte</button>
-              </div>
-            </div>
-
-            <div class="sim-divider"></div>
-
-            <div class="sim-sliders-wrap" id="sim-advanced">
-              <div class="sim-sliders-head">
-                <span class="micro-label">Valores de sensores</span>
-                <label class="check-inline">
-                  <input type="checkbox" id="sim-auto-var" checked>
-                  <span>Variación leve automática</span>
-                </label>
-              </div>
-              <div class="sim-sliders">
-                <div class="slider-col">
-                  <div class="slider-label-row">
-                    <label for="sim-slider-temp">Temperatura</label>
-                    <strong id="sim-slider-temp-val">25.0 °C</strong>
-                  </div>
-                  <input type="range" id="sim-slider-temp" min="15" max="45" step="0.5" value="25.0">
-                </div>
-                <div class="slider-col">
-                  <div class="slider-label-row">
-                    <label for="sim-slider-luz">Luz solar</label>
-                    <strong id="sim-slider-luz-val">1100</strong>
-                  </div>
-                  <input type="range" id="sim-slider-luz" min="0" max="4095" step="25" value="1100">
-                </div>
-                <div class="slider-col">
-                  <div class="slider-label-row">
-                    <label for="sim-slider-hum">Humedad</label>
-                    <strong id="sim-slider-hum-val">45%</strong>
-                  </div>
-                  <input type="range" id="sim-slider-hum" min="20" max="95" step="1" value="45">
-                </div>
-              </div>
-            </div>
-          </section>
-        </div>
-
-        <!-- COLUMNA DERECHA: Lecturas en vivo (solo lectura) + Reglas automáticas (editable) -->
+        <!-- COLUMNA DERECHA: Clima actual + Panel limpio con 2 pestañas (Simulador / Reglas) -->
         <aside class="col-stack">
-          <!-- Tarjeta 4: Lecturas en vivo -->
+          <!-- Tarjeta 2: Lecturas en vivo (limpia y directa) -->
           <section class="surface block-card" id="card-sensores">
             <div class="card-head">
-              <div>
-                <h2>Clima actual</h2>
-                <p class="card-sub">Lecturas recibidas en tiempo real.</p>
-              </div>
+              <h2>Clima actual</h2>
               <span class="rain-pill" id="val-lluvia">Sin lluvia</span>
             </div>
 
@@ -210,71 +138,122 @@
             </div>
           </section>
 
-          <!-- Tarjeta 5: Reglas automáticas (sección editable separada) -->
-          <section class="surface block-card editable-card config-card">
-            <div class="card-head">
-              <div>
-                <h2>Reglas del modo automático</h2>
-                <p class="card-sub">Se extiende con lluvia o humedad alta, o si temperatura <strong>o</strong> luz superan su límite.</p>
-              </div>
-              <span class="section-tag tag-edit">Modificable</span>
+          <!-- Tarjeta 3: Controles editables separados en 2 pestañas (sin saturar la vista) -->
+          <section class="surface block-card editable-card config-card no-print">
+            <div class="subtabs-bar" role="tablist" aria-label="Herramientas de configuración">
+              <button type="button" class="subtab-btn active" id="subtab-btn-sim" data-subtab="sim" role="tab" aria-selected="true">Simulador de clima</button>
+              <button type="button" class="subtab-btn" id="subtab-btn-reglas" data-subtab="reglas" role="tab" aria-selected="false">Reglas automáticas</button>
             </div>
 
-            <div class="manual-notice hidden" id="manual-rules-notice">
-              Modo manual activo: pulsa <strong>Modo automático</strong> para que el toldo siga estas reglas.
-            </div>
+            <!-- Sub-pestaña A: Simulador de clima -->
+            <div class="subtab-pane active" id="sim-lab" data-pane="sim">
+              <p class="card-sub">Elige un escenario o mueve los sensores para probar la reacción del toldo.</p>
 
-            <div class="settings-list">
-              <div class="setting-row">
-                <div class="setting-info">
-                  <label for="in-temp">Límite de temperatura (°C)</label>
-                  <div class="range-guide">20–26 °C fresco · 27–31 °C cálido · 32 °C o más: calor fuerte.</div>
+              <div class="sim-scenarios-col">
+                <span class="micro-label">Escenarios</span>
+                <div class="sim-btns">
+                  <button type="button" class="sim-btn" id="btn-esc-estable">Normal</button>
+                  <button type="button" class="sim-btn" id="btn-esc-sol">Sol y calor</button>
+                  <button type="button" class="sim-btn sim-btn-rain" id="btn-esc-gota">1 gota</button>
+                  <button type="button" class="sim-btn sim-btn-rain" id="btn-esc-llovizna">Llovizna</button>
+                  <button type="button" class="sim-btn sim-btn-rain" id="btn-esc-lluvia">Lluvia fuerte</button>
                 </div>
-                <input type="number" id="in-temp" min="0" max="60" step="0.5" value="30.0">
               </div>
 
-              <div class="setting-row">
-                <div class="setting-info">
-                  <label for="in-luz">Límite de luz solar (0 a 4095)</label>
-                  <div class="range-guide">0–500 nublado · 600–1999 sol suave · 2000–4095 sol intenso.</div>
-                </div>
-                <input type="number" id="in-luz" min="0" max="4095" step="50" value="2000">
-              </div>
+              <div class="sim-divider"></div>
 
-              <div class="setting-row">
-                <div class="setting-info">
-                  <label for="in-hum">Límite de humedad (%)</label>
-                  <div class="range-guide">30–55% seco (ideal ropa) · 60–75% húmedo · 76% o más: humedad alta.</div>
+              <div class="sim-sliders-wrap" id="sim-advanced">
+                <div class="sim-sliders-head">
+                  <span class="micro-label">Sensores manuales</span>
+                  <label class="check-inline">
+                    <input type="checkbox" id="sim-auto-var" checked>
+                    <span>Variación leve</span>
+                  </label>
                 </div>
-                <input type="number" id="in-hum" min="10" max="100" step="1" value="60">
-              </div>
-
-              <div class="setting-row setting-rain">
-                <div class="setting-info">
-                  <label for="in-lluvia">Sensibilidad a la lluvia (0 a 4095)</label>
-                  <div class="range-guide">3500–3800: 1 gota · 2500–3400: llovizna · 1500–2400: moderada · menor a 1500: fuerte.</div>
-                  <div class="rain-presets">
-                    <button type="button" class="preset-link" data-lluvia="3600">1 gota (3600)</button>
-                    <button type="button" class="preset-link" data-lluvia="2800">Llovizna (2800)</button>
-                    <button type="button" class="preset-link" data-lluvia="1500">Lluvia fuerte (1500)</button>
+                <div class="sim-sliders sim-sliders-vertical">
+                  <div class="slider-col">
+                    <div class="slider-label-row">
+                      <label for="sim-slider-temp">Temperatura</label>
+                      <strong id="sim-slider-temp-val">25.0 °C</strong>
+                    </div>
+                    <input type="range" id="sim-slider-temp" min="15" max="45" step="0.5" value="25.0">
+                  </div>
+                  <div class="slider-col">
+                    <div class="slider-label-row">
+                      <label for="sim-slider-luz">Luz solar</label>
+                      <strong id="sim-slider-luz-val">1100</strong>
+                    </div>
+                    <input type="range" id="sim-slider-luz" min="0" max="4095" step="25" value="1100">
+                  </div>
+                  <div class="slider-col">
+                    <div class="slider-label-row">
+                      <label for="sim-slider-hum">Humedad</label>
+                      <strong id="sim-slider-hum-val">45%</strong>
+                    </div>
+                    <input type="range" id="sim-slider-hum" min="20" max="95" step="1" value="45">
                   </div>
                 </div>
-                <input type="number" id="in-lluvia" min="200" max="4000" step="50" value="2500">
-              </div>
-
-              <div class="profile-row">
-                <div class="setting-info">
-                  <span class="field-title">Si hace mucho sol sin lluvia:</span>
-                  <div class="range-guide" id="profile-desc">El toldo sale para dar sombra y proteger la ropa.</div>
-                </div>
-                <div class="profile-switch">
-                  <button type="button" class="prof-btn active" data-perfil="PROTECCION_TOTAL">Cubrir</button>
-                  <button type="button" class="prof-btn" data-perfil="SECADO_SOLAR">Dejar secar</button>
-                </div>
               </div>
             </div>
 
-            <button type="button" class="btn btn-primary save-btn" id="btn-guardar-config">Guardar ajustes</button>
+            <!-- Sub-pestaña B: Reglas automáticas -->
+            <div class="subtab-pane" id="pane-reglas" data-pane="reglas">
+              <div class="manual-notice hidden" id="manual-rules-notice">
+                Modo manual activo: pulsa <strong>Modo automático</strong> para aplicar estas reglas.
+              </div>
+
+              <div class="settings-list">
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <label for="in-temp">Límite de temperatura (°C)</label>
+                    <div class="range-guide">20–26 °C fresco · 27–31 °C cálido · 32 °C+: calor fuerte.</div>
+                  </div>
+                  <input type="number" id="in-temp" min="0" max="60" step="0.5" value="30.0">
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <label for="in-luz">Límite de luz solar (0 a 4095)</label>
+                    <div class="range-guide">0–500 nublado · 600–1999 suave · 2000–4095 intenso.</div>
+                  </div>
+                  <input type="number" id="in-luz" min="0" max="4095" step="50" value="2000">
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <label for="in-hum">Límite de humedad (%)</label>
+                    <div class="range-guide">30–55% seco · 60–75% húmedo · 76%+: humedad alta.</div>
+                  </div>
+                  <input type="number" id="in-hum" min="10" max="100" step="1" value="60">
+                </div>
+
+                <div class="setting-row setting-rain">
+                  <div class="setting-info">
+                    <label for="in-lluvia">Sensibilidad a la lluvia (0 a 4095)</label>
+                    <div class="range-guide">3500–3800: 1 gota · 2500–3400: llovizna · &lt;1500: fuerte.</div>
+                    <div class="rain-presets">
+                      <button type="button" class="preset-link" data-lluvia="3600">1 gota (3600)</button>
+                      <button type="button" class="preset-link" data-lluvia="2800">Llovizna (2800)</button>
+                      <button type="button" class="preset-link" data-lluvia="1500">Fuerte (1500)</button>
+                    </div>
+                  </div>
+                  <input type="number" id="in-lluvia" min="200" max="4000" step="50" value="2500">
+                </div>
+
+                <div class="profile-row">
+                  <div class="setting-info">
+                    <span class="field-title">Con sol fuerte sin lluvia:</span>
+                    <div class="range-guide" id="profile-desc">El toldo sale para dar sombra y proteger la ropa.</div>
+                  </div>
+                  <div class="profile-switch">
+                    <button type="button" class="prof-btn active" data-perfil="PROTECCION_TOTAL">Cubrir</button>
+                    <button type="button" class="prof-btn" data-perfil="SECADO_SOLAR">Dejar secar</button>
+                  </div>
+                </div>
+              </div>
+
+              <button type="button" class="btn btn-primary save-btn" id="btn-guardar-config">Guardar ajustes</button>
+            </div>
           </section>
         </aside>
 
@@ -371,6 +350,23 @@
             <button type="button" class="period-btn active" data-tview="eventos">Sucesos importantes</button>
             <button type="button" class="period-btn" data-tview="muestras">Lecturas guardadas</button>
           </div>
+        </div>
+
+        <!-- Filtros ágiles por categoría de suceso / lectura -->
+        <div class="filter-bar" id="filter-bar-eventos" role="group" aria-label="Filtrar sucesos por tipo">
+          <button type="button" class="filter-chip active" data-evfilter="TODOS">Todos <span class="chip-count" id="cnt-ev-TODOS">0</span></button>
+          <button type="button" class="filter-chip" data-evfilter="TOLDO">Toldo <span class="chip-count" id="cnt-ev-TOLDO">0</span></button>
+          <button type="button" class="filter-chip" data-evfilter="LLUVIA">Lluvia <span class="chip-count" id="cnt-ev-LLUVIA">0</span></button>
+          <button type="button" class="filter-chip" data-evfilter="CLIMA">Clima <span class="chip-count" id="cnt-ev-CLIMA">0</span></button>
+          <button type="button" class="filter-chip" data-evfilter="CONTROL">Control <span class="chip-count" id="cnt-ev-CONTROL">0</span></button>
+          <button type="button" class="filter-chip" data-evfilter="CONFIG">Ajustes <span class="chip-count" id="cnt-ev-CONFIG">0</span></button>
+        </div>
+
+        <div class="filter-bar hidden" id="filter-bar-muestras" role="group" aria-label="Filtrar lecturas">
+          <button type="button" class="filter-chip active" data-mfilter="TODAS">Todas <span class="chip-count" id="cnt-m-TODAS">0</span></button>
+          <button type="button" class="filter-chip" data-mfilter="LLUVIA">Con lluvia <span class="chip-count" id="cnt-m-LLUVIA">0</span></button>
+          <button type="button" class="filter-chip" data-mfilter="EXTENDIDO">Toldo extendido <span class="chip-count" id="cnt-m-EXTENDIDO">0</span></button>
+          <button type="button" class="filter-chip" data-mfilter="CAMBIOS">Solo cambios <span class="chip-count" id="cnt-m-CAMBIOS">0</span></button>
         </div>
 
         <div class="table-wrap" id="wrap-eventos">

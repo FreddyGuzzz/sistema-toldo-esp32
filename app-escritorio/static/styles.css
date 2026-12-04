@@ -245,7 +245,7 @@ body {
 
 .dashboard-grid {
   display: grid;
-  grid-template-columns: 1.15fr 1fr;
+  grid-template-columns: 1.32fr 1fr;
   gap: 16px;
   align-items: start;
 }
@@ -409,6 +409,68 @@ body {
   will-change: width;
 }
 
+.scene-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--surface);
+}
+
+/* Sub-pestañas limpias en columna derecha (Simulador / Reglas) */
+.subtabs-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 7px;
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+}
+
+.subtab-btn {
+  padding: 6px 10px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: inherit;
+  font-size: 0.81rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.subtab-btn:hover { color: var(--ink); }
+.subtab-btn.active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.subtab-pane {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1 1 auto;
+}
+
+.subtab-pane.active {
+  display: flex;
+}
+
+.sim-scenarios-col {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.sim-sliders-vertical {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 /* ---------------- CONTROL DEL TOLDO Y SIMULADOR SEPARADO ---------------- */
 .action-buttons {
   display: grid;
@@ -487,6 +549,11 @@ body {
   grid-template-columns: repeat(3, 1fr);
   gap: 12px;
   align-items: center;
+}
+
+.sim-sliders.sim-sliders-vertical {
+  grid-template-columns: 1fr;
+  gap: 9px;
 }
 
 .slider-col {
@@ -1025,6 +1092,47 @@ input:focus { outline: none; border-color: var(--primary); }
 .table-head h3 { font-size: 0.92rem; font-weight: 700; }
 .table-sub { font-size: 0.77rem; color: var(--ink-muted); margin-top: 2px; }
 
+/* Filtros ágiles de bitácora */
+.filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.filter-chip:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.filter-chip.active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--surface);
+}
+
+.chip-count {
+  font-size: 0.7rem;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
 .table-wrap {
   max-height: 265px;
   overflow: auto;
@@ -1152,45 +1260,60 @@ input:focus { outline: none; border-color: var(--primary); }
   .card-sub { font-size: clamp(0.7rem, 1.06vh, 0.77rem); line-height: 1.24; }
 
   .scene-card {
-    flex: 1 1 0;
+    height: 100%;
     min-height: 0;
   }
 
   .canvas-stage {
     flex: 1 1 0;
-    min-height: 150px;
-    max-height: clamp(220px, 46vh, 420px);
+    min-height: 240px;
+    max-height: none;
     aspect-ratio: auto;
     height: auto;
   }
 
   .status-bar {
     flex: 0 0 auto;
-    padding: clamp(6px, 0.95vh, 10px) 14px clamp(5px, 0.8vh, 8px);
+    padding: clamp(8px, 1.2vh, 12px) 16px clamp(6px, 0.9vh, 9px);
   }
 
-  .status-title { font-size: clamp(0.82rem, 1.28vh, 0.91rem); }
-  .status-sub { font-size: clamp(0.7rem, 1.06vh, 0.77rem); }
+  .scene-actions {
+    flex: 0 0 auto;
+    padding: clamp(9px, 1.3vh, 13px) 16px;
+  }
+
+  .status-title { font-size: clamp(0.86rem, 1.35vh, 0.96rem); }
+  .status-sub { font-size: clamp(0.73rem, 1.1vh, 0.8rem); }
   .progress-rail { flex: 0 0 auto; }
 
   .col-stack > .block-card:not(.config-card) { flex: 0 0 auto; }
 
-  .btn { padding: clamp(5px, 0.85vh, 8px) 12px; font-size: clamp(0.77rem, 1.18vh, 0.83rem); }
-  .sim-btn { padding: clamp(3px, 0.58vh, 5px) 10px; font-size: clamp(0.73rem, 1.12vh, 0.79rem); }
-  .sim-sliders-wrap { gap: clamp(4px, 0.75vh, 8px); }
-  .slider-col { padding: clamp(5px, 0.75vh, 8px) 10px; }
-  .slider-label-row { font-size: clamp(0.7rem, 1.08vh, 0.76rem); margin-bottom: clamp(2px, 0.35vh, 4px); }
+  .btn { padding: clamp(7px, 1.05vh, 9px) 12px; font-size: clamp(0.8rem, 1.22vh, 0.85rem); }
+  .sim-btn { padding: clamp(5px, 0.8vh, 7px) 11px; font-size: clamp(0.76rem, 1.18vh, 0.81rem); }
+  .sim-sliders-wrap { gap: clamp(6px, 1vh, 10px); }
+  .sim-sliders-vertical { gap: clamp(6px, 1vh, 10px); }
+  .slider-col { padding: clamp(7px, 1.05vh, 10px) 12px; }
+  .slider-label-row { font-size: clamp(0.74rem, 1.12vh, 0.8rem); margin-bottom: clamp(3px, 0.5vh, 5px); }
 
-  .meters-list { gap: clamp(5px, 0.85vh, 9px); }
-  .meter-row { font-size: clamp(0.75rem, 1.18vh, 0.82rem); margin-bottom: clamp(2px, 0.4vh, 4px); }
-  .meter-track { height: clamp(6px, 0.88vh, 8px); }
-  .hardware-line { padding-top: clamp(5px, 0.85vh, 8px); font-size: clamp(0.72rem, 1.1vh, 0.79rem); }
+  .meters-list { gap: clamp(6px, 1vh, 10px); }
+  .meter-row { font-size: clamp(0.78rem, 1.2vh, 0.84rem); margin-bottom: clamp(3px, 0.45vh, 4px); }
+  .meter-track { height: clamp(7px, 0.95vh, 8px); }
+  .hardware-line { padding-top: clamp(6px, 0.95vh, 9px); font-size: clamp(0.75rem, 1.15vh, 0.81rem); }
 
   .config-card {
     flex: 1 1 0;
     min-height: 0;
-    justify-content: space-between;
+    justify-content: flex-start;
     overflow-y: auto;
+  }
+
+  .subtab-pane.active {
+    justify-content: flex-start;
+    gap: clamp(8px, 1.3vh, 14px);
+  }
+
+  #pane-reglas.active {
+    justify-content: space-between;
   }
 
   .manual-notice { padding: clamp(4px, 0.65vh, 6px) 9px; font-size: clamp(0.7rem, 1.06vh, 0.77rem); }
@@ -1257,6 +1380,7 @@ input:focus { outline: none; border-color: var(--primary); }
   }
 
   .table-head { flex: 0 0 auto; }
+  .filter-bar { flex: 0 0 auto; }
   .table-wrap { flex: 1 1 0; min-height: 0; max-height: none; overflow: auto; }
   .data-table th, .data-table td { padding: clamp(5px, 0.7vh, 8px) 10px; font-size: clamp(0.74rem, 1.12vh, 0.81rem); }
 }

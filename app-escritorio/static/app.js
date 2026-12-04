@@ -6,8 +6,11 @@ let estadoActual = null;
 let reportesActuales = null;
 let primeraCarga = true;
 let tabActiva = "panel";
+let subtabActiva = "sim";
 let periodoActivo = "hoy";
 let vistaTabla = "eventos";
+let filtroEventos = "TODOS";
+let filtroMuestras = "TODAS";
 let sliderBloqueado = false;
 let chartHoverPoints = [];
 let escenaToldo = null;
@@ -72,6 +75,18 @@ function describirTemperatura(t) {
   if (t >= 27) return "cálido";
   if (t >= 20) return "templado";
   return "fresco";
+}
+
+function activarSubtab(nombre) {
+  subtabActiva = nombre;
+  document.querySelectorAll(".subtab-btn[data-subtab]").forEach((b) => {
+    const activo = b.dataset.subtab === nombre;
+    b.classList.toggle("active", activo);
+    b.setAttribute("aria-selected", String(activo));
+  });
+  document.querySelectorAll(".subtab-pane[data-pane]").forEach((p) => {
+    p.classList.toggle("active", p.dataset.pane === nombre);
+  });
 }
 
 function sincronizarProgresoVisual(pct) {
@@ -142,8 +157,11 @@ function actualizarUI(data) {
     return;
   }
 
-  const simLab = getEl("sim-lab");
-  if (simLab) simLab.classList.toggle("hidden", !esSimulador);
+  const btnSubSim = getEl("subtab-btn-sim");
+  if (btnSubSim) btnSubSim.classList.toggle("hidden", !esSimulador);
+  if (!esSimulador && subtabActiva === "sim") {
+    activarSubtab("reglas");
+  }
   const srcErr = getEl("source-error-msg");
   if (srcErr) srcErr.textContent = fuente.ultimo_error || "";
 
@@ -515,6 +533,7 @@ function renderizarReportes(data) {
     ? `Mínima ${Number(r.temp_min).toFixed(1)} °C · Máxima ${Number(r.temp_max).toFixed(1)} °C ${periodoCorto}.`
     : `Sin lecturas ${periodoCorto}.`;
 
+  actualizarContadoresFiltros(eventos, muestras);
   if (vistaTabla === "eventos") {
     renderizarTablaEventos(eventos);
     tablaEventosDirty = false;
@@ -696,10 +715,40 @@ function renderizarReporteImpresion(data) {
   }
 }
 
+function actualizarContadoresFiltros(eventos, muestras) {
+  const evCounts = { TODOS: eventos.length, TOLDO: 0, LLUVIA: 0, CLIMA: 0, CONTROL: 0, CONFIG: 0 };
+  eventos.forEach((ev) => {
+    const t = String(ev.tipo || "").toUpperCase();
+    if (Object.prototype.hasOwnProperty.call(evCounts, t)) evCounts[t]++;
+  });
+  Object.entries(evCounts).forEach(([k, v]) => {
+    const el = getEl(`cnt-ev-${k}`);
+    if (el) el.textContent = v;
+  });
+
+  const mCounts = {
+    TODAS: muestras.length,
+    LLUVIA: muestras.filter((m) => !!m.lluvia).length,
+    EXTENDIDO: muestras.filter((m) => m.toldo === "EXTENDIDO").length,
+    CAMBIOS: muestras.filter((m) => !String(m.motivo_registro || "").toLowerCase().includes("periódico")).length,
+  };
+  Object.entries(mCounts).forEach(([k, v]) => {
+    const el = getEl(`cnt-m-${k}`);
+    if (el) el.textContent = v;
+  });
+}
+
 function renderizarTablaEventos(eventos) {
   const tbody = getEl("tbody-eventos");
-  if (!eventos.length) {
-    tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">No hay sucesos registrados en este periodo.</td></tr>';
+  const filtrados = filtroEventos === "TODOS"
+    ? eventos
+    : eventos.filter((ev) => String(ev.tipo || "").toUpperCase() === filtroEventos);
+
+  if (!filtrados.length) {
+    const msg = eventos.length
+      ? "No hay sucesos de esta categoría en este periodo."
+      : "No hay sucesos registrados en este periodo.";
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">${msg}</td></tr>`;
     return;
   }
 
@@ -712,7 +761,7 @@ function renderizarTablaEventos(eventos) {
     SISTEMA: ["Sistema", "cat-sistema"],
   };
 
-  tbody.innerHTML = [...eventos].reverse().slice(0, 80).map((ev) => {
+  tbody.innerHTML = [...filtrados].reverse().slice(0, 80).map((ev) => {
     const [lbl, cls] = labels[ev.tipo] || [ev.tipo, "cat-sistema"];
     return `
       <tr>
@@ -729,12 +778,24 @@ function renderizarTablaEventos(eventos) {
 
 function renderizarTablaMuestras(muestras) {
   const tbody = getEl("tbody-muestras");
-  if (!muestras.length) {
-    tbody.innerHTML = '<tr><td colspan="8" class="empty-cell">No hay lecturas registradas en este periodo.</td></tr>';
+  let filtradas = muestras;
+  if (filtroMuestras === "LLUVIA") {
+    filtradas = muestras.filter((m) => !!m.lluvia);
+  } else if (filtroMuestras === "EXTENDIDO") {
+    filtradas = muestras.filter((m) => m.toldo === "EXTENDIDO");
+  } else if (filtroMuestras === "CAMBIOS") {
+    filtradas = muestras.filter((m) => !String(m.motivo_registro || "").toLowerCase().includes("periódico"));
+  }
+
+  if (!filtradas.length) {
+    const msg = muestras.length
+      ? "No hay lecturas que coincidan con este filtro."
+      : "No hay lecturas registradas en este periodo.";
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">${msg}</td></tr>`;
     return;
   }
 
-  tbody.innerHTML = [...muestras].reverse().slice(0, 80).map((m) => `
+  tbody.innerHTML = [...filtradas].reverse().slice(0, 80).map((m) => `
     <tr>
       <td>${escapeHtml(m.timestamp)}</td>
       <td>${escapeHtml(m.motivo_registro || "Cambio relevante")}</td>
@@ -1018,6 +1079,11 @@ function bindEvents() {
   getEl("btn-print-rep").addEventListener("click", imprimirReporte);
   getEl("btn-reset-rep").addEventListener("click", reiniciarReportes);
 
+  // Sub-pestañas Simulador / Reglas automáticas
+  document.querySelectorAll(".subtab-btn[data-subtab]").forEach((btn) => {
+    btn.addEventListener("click", () => activarSubtab(btn.dataset.subtab));
+  });
+
   // Switch tabla eventos / lecturas (renderizado bajo demanda)
   document.querySelectorAll("#table-view-switch .period-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1027,6 +1093,8 @@ function bindEvents() {
       });
       getEl("wrap-eventos").classList.toggle("hidden", vistaTabla !== "eventos");
       getEl("wrap-muestras").classList.toggle("hidden", vistaTabla !== "muestras");
+      getEl("filter-bar-eventos").classList.toggle("hidden", vistaTabla !== "eventos");
+      getEl("filter-bar-muestras").classList.toggle("hidden", vistaTabla !== "muestras");
       if (reportesActuales) {
         if (vistaTabla === "eventos" && tablaEventosDirty) {
           renderizarTablaEventos(reportesActuales.eventos || []);
@@ -1035,6 +1103,32 @@ function bindEvents() {
           renderizarTablaMuestras(reportesActuales.muestras || []);
           tablaMuestrasDirty = false;
         }
+      }
+    });
+  });
+
+  // Filtros ágiles por categoría en Sucesos importantes (0ms en memoria)
+  document.querySelectorAll("#filter-bar-eventos .filter-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      filtroEventos = chip.dataset.evfilter || "TODOS";
+      document.querySelectorAll("#filter-bar-eventos .filter-chip").forEach((c) => {
+        c.classList.toggle("active", c === chip);
+      });
+      if (reportesActuales) {
+        renderizarTablaEventos(reportesActuales.eventos || []);
+      }
+    });
+  });
+
+  // Filtros ágiles en Lecturas guardadas (0ms en memoria)
+  document.querySelectorAll("#filter-bar-muestras .filter-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      filtroMuestras = chip.dataset.mfilter || "TODAS";
+      document.querySelectorAll("#filter-bar-muestras .filter-chip").forEach((c) => {
+        c.classList.toggle("active", c === chip);
+      });
+      if (reportesActuales) {
+        renderizarTablaMuestras(reportesActuales.muestras || []);
       }
     });
   });
