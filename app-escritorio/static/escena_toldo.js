@@ -175,18 +175,8 @@
       this.garmentDrips = [];
       this.garments = this._initGarments();
 
-      // Caché offscreen para fondo estático (jardín, piso, fachada) y nube -> enorme ahorro de CPU/GPU
-      this._staticCache = {
-        canvas: null,
-        rainBucket: -1,
-        padX: -1,
-        padY: -1,
-      };
-      this._cloudCache = {
-        canvas: null,
-        rainBucket: -1,
-      };
-
+      // Nota: renderizado directo optimizado por lotes (sin cachés offscreen) para evitar
+      // pérdidas de contexto GPU en Chromium/Windows y garantizar 100% estabilidad visual.
       this._onResize = () => this._updateCanvasSize();
       this._onLoop = (ts) => this._tick(ts);
       this._onVisibility = () => {
@@ -804,101 +794,6 @@
       };
     }
 
-    // ==================== CACHÉ OFFSCREEN DE CAPAS ESTÁTICAS ====================
-    _ensureStaticBackdropCache(bounds, rainBucket) {
-      if (typeof document === "undefined" || typeof document.createElement !== "function") {
-        return null;
-      }
-      const padX = Math.max(0, Math.round(-bounds.x));
-      const padY = Math.max(0, Math.round(-bounds.y));
-      const c = this._staticCache;
-      if (c.canvas && c.rainBucket === rainBucket && c.padX === padX && c.padY === padY) {
-        return c.canvas;
-      }
-      try {
-        const scale = 1.5;
-        const w = Math.ceil(bounds.w * scale);
-        const h = Math.ceil(bounds.h * scale);
-        const off = c.canvas || document.createElement("canvas");
-        off.width = w;
-        off.height = h;
-        const octx = off.getContext("2d");
-        if (!octx) return null;
-        octx.setTransform(scale, 0, 0, scale, -bounds.x * scale, -bounds.y * scale);
-        octx.clearRect(bounds.x, bounds.y, bounds.w, bounds.h);
-
-        const savedRain = this.state.rainIntensity;
-        this.state.rainIntensity = rainBucket / 10;
-        this._drawBackgroundGarden(octx, bounds);
-        this._drawPatioFloorStatic(octx, bounds);
-        this._drawHouseFacadeStatic(octx, bounds);
-        this.state.rainIntensity = savedRain;
-
-        c.canvas = off;
-        c.rainBucket = rainBucket;
-        c.padX = padX;
-        c.padY = padY;
-        return off;
-      } catch (_err) {
-        return null;
-      }
-    }
-
-    _ensureCloudSprite(rainBucket) {
-      if (typeof document === "undefined" || typeof document.createElement !== "function") {
-        return null;
-      }
-      const c = this._cloudCache;
-      if (c.canvas && c.rainBucket === rainBucket) {
-        return c.canvas;
-      }
-      try {
-        const off = c.canvas || document.createElement("canvas");
-        off.width = 200;
-        off.height = 90;
-        const octx = off.getContext("2d");
-        if (!octx) return null;
-        octx.clearRect(0, 0, 200, 90);
-        octx.save();
-        octx.translate(100, 48);
-
-        const rain = rainBucket / 10;
-        const rimTone = lerpColor([255, 254, 252], [132, 144, 160], rain);
-        const midTone = lerpColor([238, 244, 250], [88, 102, 120], rain);
-        const darkTone = lerpColor([206, 218, 232], [52, 64, 80], rain);
-
-        octx.fillStyle = rgb(darkTone, 0.86);
-        octx.beginPath();
-        octx.ellipse(0, 15, 84, 16, 0, 0, Math.PI * 2);
-        octx.fill();
-
-        const puffs = [
-          { x: -50, y: 5, r: 23 },
-          { x: -20, y: -10, r: 33 },
-          { x: 18, y: -7, r: 30 },
-          { x: 52, y: 6, r: 22 },
-          { x: 2, y: 8, r: 26 },
-        ];
-        for (const pf of puffs) {
-          const g = octx.createRadialGradient(pf.x + 6, pf.y - 10, 4, pf.x, pf.y, pf.r);
-          g.addColorStop(0, rgb(rimTone));
-          g.addColorStop(0.58, rgb(midTone));
-          g.addColorStop(1, rgb(darkTone, 0.84));
-          octx.fillStyle = g;
-          octx.beginPath();
-          octx.arc(pf.x, pf.y, pf.r, 0, Math.PI * 2);
-          octx.fill();
-        }
-        octx.restore();
-
-        c.canvas = off;
-        c.rainBucket = rainBucket;
-        return off;
-      } catch (_err) {
-        return null;
-      }
-    }
-
     _render() {
       const ctx = this.ctx;
       const { width, height, dpr, scale, offsetX, offsetY } = this.viewport;
@@ -923,21 +818,15 @@
       const p = clamp(this.state.progreso / 100, 0, 1);
       const leadDist = lerp(AWNING_MIN_OFFSET, AWNING_MAX_OFFSET, p);
       const leadPt = railPoint(leadDist);
-      const rainBucket = Math.round(clamp(this.state.rainIntensity, 0, 1) * 10);
 
-      // 1. Cielo, sol y nubes (sprite pre-horneado)
+      // 1. Cielo, sol y nubes (dibujo directo ligero por lotes, inmune a pérdida de textura GPU)
       this._drawSkyAndSun(ctx, sky, fullBounds);
-      this._drawClouds(ctx, rainBucket);
+      this._drawClouds(ctx);
 
-      // 2. Escenario estático pre-horneado (jardín + piso de losetas + fachada de casa)
-      const backdrop = this._ensureStaticBackdropCache(fullBounds, rainBucket);
-      if (backdrop && typeof ctx.drawImage === "function") {
-        ctx.drawImage(backdrop, fullBounds.x, fullBounds.y, fullBounds.w, fullBounds.h);
-      } else {
-        this._drawBackgroundGarden(ctx, fullBounds);
-        this._drawPatioFloorStatic(ctx, fullBounds);
-        this._drawHouseFacadeStatic(ctx, fullBounds);
-      }
+      // 2. Jardín trasero, piso de losetas y fachada de casa (dibujo directo optimizado)
+      this._drawBackgroundGarden(ctx, fullBounds);
+      this._drawPatioFloorStatic(ctx, fullBounds);
+      this._drawHouseFacadeStatic(ctx, fullBounds);
 
       // 3. Brillo húmedo dinámico en piso descubierto al llover
       this._drawPatioWetSheen(ctx, fullBounds, p, leadPt.x);
@@ -1028,23 +917,43 @@
       }
     }
 
-    _drawClouds(ctx, rainBucket) {
+    _drawClouds(ctx) {
       const rain = this.state.rainIntensity;
       const lowLightMist = smoothstep(1400, 300, this.state.luz) * 0.42;
       const cloudVis = Math.max(rain, 0.2 + lowLightMist);
       if (cloudVis <= 0.02) return;
 
-      const baseAlpha = rain > 0.15 ? lerp(0.42, 0.94, rain) : 0.25 + lowLightMist * 0.5;
-      const sprite = this._ensureCloudSprite(rainBucket);
+      const baseAlpha = rain > 0.15 ? lerp(0.42, 0.92, rain) : 0.24 + lowLightMist * 0.48;
+      const rimTone = lerpColor([255, 254, 252], [128, 140, 156], rain);
+      const midTone = lerpColor([236, 243, 250], [84, 98, 116], rain);
+      const darkTone = lerpColor([204, 216, 230], [50, 62, 78], rain);
 
-      if (sprite && typeof ctx.drawImage === "function") {
+      for (const c of this.clouds) {
+        const s = c.scale;
         ctx.save();
-        ctx.globalAlpha = baseAlpha;
-        for (const c of this.clouds) {
-          const w = 200 * c.scale;
-          const h = 90 * c.scale;
-          ctx.drawImage(sprite, c.x - w * 0.5, c.y - h * 0.53, w, h);
-        }
+        ctx.translate(c.x, c.y);
+        ctx.scale(s, s);
+
+        // Base sombreada (1 draw call)
+        ctx.fillStyle = rgb(darkTone, baseAlpha * 0.85);
+        ctx.beginPath();
+        ctx.ellipse(0, 14, 82, 15, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Cuerpo de nube en 1 solo path agrupado con 1 gradiente vertical (sin 25 radiales/frame)
+        const cGrad = ctx.createLinearGradient(0, -40, 0, 24);
+        cGrad.addColorStop(0, rgb(rimTone, baseAlpha));
+        cGrad.addColorStop(0.65, rgb(midTone, baseAlpha));
+        cGrad.addColorStop(1, rgb(darkTone, baseAlpha * 0.88));
+        ctx.fillStyle = cGrad;
+        ctx.beginPath();
+        ctx.arc(-48, 5, 22, 0, Math.PI * 2);
+        ctx.arc(-18, -10, 32, 0, Math.PI * 2);
+        ctx.arc(18, -7, 29, 0, Math.PI * 2);
+        ctx.arc(50, 6, 21, 0, Math.PI * 2);
+        ctx.arc(2, 8, 25, 0, Math.PI * 2);
+        ctx.fill();
+
         ctx.restore();
       }
     }
@@ -1077,30 +986,42 @@
       drawCypress(872, 250, 22, 76);
       drawCypress(832, 272, 16, 56);
 
+      // Follaje agrupado por tono (3 draw calls totales en lugar de 96 fills individuales)
+      const hiCol = lerpColor([118, 158, 92], [62, 84, 66], rainDark);
+      const midCol = lerpColor([66, 102, 58], [44, 66, 50], rainDark);
+      const darkCol = lerpColor([46, 74, 42], [32, 48, 38], rainDark);
+
+      ctx.fillStyle = rgb(darkCol);
+      ctx.beginPath();
       for (const cl of this.foliageLeaves) {
-        const darkCol = lerpColor(
-          [Math.round(cl.tone[0] * 0.68), Math.round(cl.tone[1] * 0.72), Math.round(cl.tone[2] * 0.72)],
-          [32, 48, 38],
-          rainDark
-        );
-        const midCol = lerpColor(cl.tone, [44, 66, 50], rainDark);
-        const hiCol = lerpColor([118, 158, 92], [62, 84, 66], rainDark);
-
-        ctx.fillStyle = rgb(darkCol);
-        ctx.beginPath();
+        ctx.moveTo(cl.x + cl.rx, cl.y);
         ctx.ellipse(cl.x, cl.y, cl.rx, cl.ry, 0, 0, Math.PI * 2);
-        ctx.fill();
+      }
+      ctx.fill();
 
+      ctx.fillStyle = rgb(midCol, 0.92);
+      ctx.beginPath();
+      for (const cl of this.foliageLeaves) {
         for (const lf of cl.sub) {
-          const lx = cl.x + lf.dx;
-          const ly = cl.y + lf.dy;
-          const col = lf.shade > 0.68 ? hiCol : lf.shade > 0.32 ? midCol : darkCol;
-          ctx.fillStyle = rgb(col, 0.92);
-          ctx.beginPath();
+          if (lf.shade > 0.68 || lf.shade <= 0.32) continue;
+          const lx = cl.x + lf.dx, ly = cl.y + lf.dy;
+          ctx.moveTo(lx + lf.r, ly);
           ctx.arc(lx, ly, lf.r, 0, Math.PI * 2);
-          ctx.fill();
         }
       }
+      ctx.fill();
+
+      ctx.fillStyle = rgb(hiCol, 0.92);
+      ctx.beginPath();
+      for (const cl of this.foliageLeaves) {
+        for (const lf of cl.sub) {
+          if (lf.shade <= 0.68) continue;
+          const lx = cl.x + lf.dx, ly = cl.y + lf.dy;
+          ctx.moveTo(lx + lf.r, ly);
+          ctx.arc(lx, ly, lf.r, 0, Math.PI * 2);
+        }
+      }
+      ctx.fill();
 
       const wallGrad = ctx.createLinearGradient(0, 322, 0, HORIZON_Y);
       wallGrad.addColorStop(0, rgb(lerpColor([238, 226, 206], [164, 158, 152], rainDark)));
@@ -1173,36 +1094,43 @@
         rowY.push(HORIZON_Y + Math.pow(r / rows, 1.25) * (SCENE_H - HORIZON_Y + 38));
       }
 
+      // Variación cerámica agrupada en 2 draw calls (en vez de 171 fills individuales)
       const cols = 15;
+      ctx.fillStyle = "rgba(255, 228, 198, 0.055)";
+      ctx.beginPath();
       for (let r = 0; r < rows; r++) {
-        const yTop = rowY[r];
-        const yBot = rowY[r + 1];
+        const yTop = rowY[r], yBot = rowY[r + 1];
         const sTop = (yTop - vpY) / (HORIZON_Y - vpY);
         const sBot = (yBot - vpY) / (HORIZON_Y - vpY);
-
         for (let c = -4; c < cols; c++) {
-          const baseX0 = 180 + c * 74;
-          const baseX1 = baseX0 + 74;
-          const x0t = vpX + (baseX0 - vpX) * sTop;
-          const x1t = vpX + (baseX1 - vpX) * sTop;
-          const x0b = vpX + (baseX0 - vpX) * sBot;
-          const x1b = vpX + (baseX1 - vpX) * sBot;
-
-          const checker = Math.abs((r * 7 + c * 5) % 6);
-          const shade = (checker - 2.5) * 0.028;
-          ctx.fillStyle =
-            shade >= 0
-              ? `rgba(255, 228, 198, ${shade.toFixed(3)})`
-              : `rgba(68, 26, 14, ${Math.abs(shade).toFixed(3)})`;
-          ctx.beginPath();
-          ctx.moveTo(x0t, yTop);
-          ctx.lineTo(x1t, yTop);
-          ctx.lineTo(x1b, yBot);
-          ctx.lineTo(x0b, yBot);
+          if (Math.abs((r * 7 + c * 5) % 6) < 3) continue;
+          const baseX0 = 180 + c * 74, baseX1 = baseX0 + 74;
+          ctx.moveTo(vpX + (baseX0 - vpX) * sTop, yTop);
+          ctx.lineTo(vpX + (baseX1 - vpX) * sTop, yTop);
+          ctx.lineTo(vpX + (baseX1 - vpX) * sBot, yBot);
+          ctx.lineTo(vpX + (baseX0 - vpX) * sBot, yBot);
           ctx.closePath();
-          ctx.fill();
         }
       }
+      ctx.fill();
+
+      ctx.fillStyle = "rgba(68, 26, 14, 0.055)";
+      ctx.beginPath();
+      for (let r = 0; r < rows; r++) {
+        const yTop = rowY[r], yBot = rowY[r + 1];
+        const sTop = (yTop - vpY) / (HORIZON_Y - vpY);
+        const sBot = (yBot - vpY) / (HORIZON_Y - vpY);
+        for (let c = -4; c < cols; c++) {
+          if (Math.abs((r * 7 + c * 5) % 6) >= 3) continue;
+          const baseX0 = 180 + c * 74, baseX1 = baseX0 + 74;
+          ctx.moveTo(vpX + (baseX0 - vpX) * sTop, yTop);
+          ctx.lineTo(vpX + (baseX1 - vpX) * sTop, yTop);
+          ctx.lineTo(vpX + (baseX1 - vpX) * sBot, yBot);
+          ctx.lineTo(vpX + (baseX0 - vpX) * sBot, yBot);
+          ctx.closePath();
+        }
+      }
+      ctx.fill();
 
       if (this.textures.clay) {
         ctx.fillStyle = this.textures.clay;
@@ -1327,7 +1255,12 @@
         ctx.fillRect(bx + 1, 104, 3, 7);
       }
 
-      ctx.fillStyle = rgb(lerpColor([168, 78, 52], [126, 64, 46], rainDark));
+      // Tejado con 1 solo gradiente compartido (en vez de 16 gradientes/frame)
+      const roofGrad = ctx.createLinearGradient(0, 42, 0, 96);
+      roofGrad.addColorStop(0, rgb(lerpColor([204, 104, 72], [146, 80, 60], rainDark)));
+      roofGrad.addColorStop(0.55, rgb(lerpColor([176, 82, 54], [128, 66, 48], rainDark)));
+      roofGrad.addColorStop(1, rgb(lerpColor([142, 58, 38], [104, 50, 36], rainDark)));
+      ctx.fillStyle = roofGrad;
       ctx.beginPath();
       ctx.moveTo(leftX, 42);
       ctx.lineTo(240, 42);
@@ -1336,32 +1269,32 @@
       ctx.closePath();
       ctx.fill();
 
+      // Líneas de separación y crestas de tejas en 2 paths agrupados
+      ctx.strokeStyle = "rgba(82, 28, 16, 0.36)";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
       for (let tx = Math.floor((leftX - 18) / 17) * 17; tx < 256; tx += 17) {
-        const tileG = ctx.createLinearGradient(tx, 44, tx + 16, 96);
-        tileG.addColorStop(0, rgb(lerpColor([204, 104, 72], [146, 80, 60], rainDark)));
-        tileG.addColorStop(0.55, rgb(lerpColor([176, 82, 54], [128, 66, 48], rainDark)));
-        tileG.addColorStop(1, rgb(lerpColor([142, 58, 38], [104, 50, 36], rainDark)));
-        ctx.fillStyle = tileG;
-        ctx.beginPath();
         ctx.moveTo(tx, 44);
-        ctx.lineTo(tx + 14.5, 44);
-        ctx.lineTo(tx + 24, 96);
         ctx.lineTo(tx + 9.5, 96);
-        ctx.closePath();
-        ctx.fill();
+      }
+      ctx.stroke();
 
-        ctx.strokeStyle = "rgba(255, 214, 184, 0.24)";
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
+      ctx.strokeStyle = "rgba(255, 214, 184, 0.25)";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      for (let tx = Math.floor((leftX - 18) / 17) * 17; tx < 256; tx += 17) {
         ctx.moveTo(tx + 4, 45);
         ctx.lineTo(tx + 13, 94);
-        ctx.stroke();
-
-        ctx.fillStyle = rgb(lerpColor([106, 40, 26], [78, 34, 24], rainDark));
-        ctx.beginPath();
-        ctx.arc(tx + 16.5, 96, 7.2, Math.PI, 0);
-        ctx.fill();
       }
+      ctx.stroke();
+
+      ctx.fillStyle = rgb(lerpColor([106, 40, 26], [78, 34, 24], rainDark));
+      ctx.beginPath();
+      for (let tx = Math.floor((leftX - 18) / 17) * 17; tx < 256; tx += 17) {
+        ctx.moveTo(tx + 16.5 + 7.2, 96);
+        ctx.arc(tx + 16.5, 96, 7.2, Math.PI, 0);
+      }
+      ctx.fill();
 
       ctx.fillStyle = "#5c5750";
       ctx.fillRect(leftX, 93, 270 - leftX, 4);

@@ -1194,12 +1194,12 @@ input:focus { outline: none; border-color: var(--primary); }
   }
 
   .manual-notice { padding: clamp(4px, 0.65vh, 6px) 9px; font-size: clamp(0.7rem, 1.06vh, 0.77rem); }
-  .setting-row { padding: clamp(3.5px, 0.65vh, 7px) 0; }
+  .setting-row { padding: clamp(2.5px, 0.55vh, 6px) 0; }
   .setting-info label, .field-title { font-size: clamp(0.75rem, 1.18vh, 0.83rem); line-height: 1.2; }
-  .range-guide { font-size: clamp(0.67rem, 1vh, 0.73rem); line-height: 1.2; margin-top: 1px; }
-  .rain-presets { margin-top: clamp(2px, 0.45vh, 5px); }
+  .range-guide { font-size: clamp(0.67rem, 1vh, 0.73rem); line-height: 1.18; margin-top: 1px; }
+  .rain-presets { margin-top: clamp(2px, 0.4vh, 5px); }
   .preset-link { padding: 1px 6px; font-size: clamp(0.67rem, 0.98vh, 0.72rem); }
-  .profile-row { padding: clamp(4px, 0.75vh, 8px) 0 1px; }
+  .profile-row { padding: clamp(3px, 0.65vh, 7px) 0 1px; }
   input[type="number"] { padding: clamp(3px, 0.5vh, 5px) 6px; font-size: clamp(0.77rem, 1.18vh, 0.85rem); }
 
   /* ---- Pestaña Reportes: 0 scroll de página, solo scroll interno en bitácora ---- */

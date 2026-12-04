@@ -32,7 +32,7 @@ const TRADUCCIONES = {
 
 const DESCRIPCIONES_PERFIL = {
   PROTECCION_TOTAL: "El toldo sale para dar sombra y proteger la ropa.",
-  SECADO_SOLAR: "El toldo queda recogido para secar la ropa; solo sale si llueve o hay humedad alta.",
+  SECADO_SOLAR: "Queda recogido para secar la ropa; solo sale si llueve o hay humedad alta.",
 };
 
 function getEl(id) {
