@@ -8,7 +8,7 @@ PUERTO_TCP = 5000
 DB_CONFIG = {
     "host": "localhost",
     "user": "root",
-    "password": "CONTRASEÑA_BD",
+    "password": "ITSON",
     "database": "domotica_toldo"
 }
 

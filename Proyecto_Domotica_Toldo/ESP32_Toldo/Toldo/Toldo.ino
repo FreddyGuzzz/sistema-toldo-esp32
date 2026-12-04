@@ -8,9 +8,9 @@
 
 // CONFIGURACIÓN DE RED Y SERVIDOR TCP
 
-const char *SSID_WIFI = "NOMBRE_DE_WIFI";
-const char *PASS_WIFI = "CONTRASEÑA_DE_WIFT";
-const char *IP_SERVIDOR_PC = "IP_PC";
+const char *SSID_WIFI = "MEGACABLE-599F";
+const char *PASS_WIFI = "UnJxvsnu";
+const char *IP_SERVIDOR_PC = "192.168.100.37";
 const uint16_t PUERTO_TCP = 5000;
 
 // PINES DE HARDWARE
@@ -49,8 +49,7 @@ bool toldoAbierto = false;
 String motivoEstado = "INICIO";
 
 // MODELO DE GRÁFICA DE ESTADOS (MAIN APP)
-enum EstadoSistema
-{
+enum EstadoSistema {
   ESTADO_REPOSO_CERRADO,
   ESTADO_ABRIENDO,
   ESTADO_REPOSO_ABIERTO,
@@ -66,11 +65,9 @@ noDelay timerSensado(2500, tareaSensadoYEnvioTCP);
 noDelay timerMotor(duracionRecorrido, finalizarMovimientoMotor, false);
 
 // FUNCIONES AUXILIARES DE TIEMPO Y ACTUADORES
-String obtenerFechaHoraActual()
-{
+String obtenerFechaHoraActual() {
   struct tm timeinfo;
-  if (getLocalTime(&timeinfo, 10))
-  {
+  if (getLocalTime(&timeinfo, 10)) {
     char buffer[25];
     strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &timeinfo);
     return String(buffer);
@@ -82,39 +79,30 @@ String obtenerFechaHoraActual()
   return String(buf);
 }
 
-void setColorRGB(bool r, bool g, bool b)
-{
+void setColorRGB(bool r, bool g, bool b) {
   digitalWrite(LED_R, r ? HIGH : LOW);
   digitalWrite(LED_G, g ? HIGH : LOW);
   digitalWrite(LED_B, b ? HIGH : LOW);
 }
 
-void actualizarLED()
-{
-  if (motivoEstado == "LLUVIA_HUMEDAD")
-  {
+void actualizarLED() {
+  if (motivoEstado == "LLUVIA_HUMEDAD") {
     setColorRGB(false, false, true);
-  }
-  else if (toldoAbierto)
-  {
+  } else if (toldoAbierto) {
     setColorRGB(false, true, false);
-  }
-  else
-  {
+  } else {
     setColorRGB(true, false, false);
   }
 }
 
-void detenerMotores()
-{
+void detenerMotores() {
   analogWrite(MOTOR1_IN1, 0);
   analogWrite(MOTOR1_IN2, 0);
   analogWrite(MOTOR2_IN3, 0);
   analogWrite(MOTOR2_IN4, 0);
 }
 
-void transicionAAbrir(String motivo)
-{
+void transicionAAbrir(String motivo) {
   if (estadoActual == ESTADO_REPOSO_ABIERTO || estadoActual == ESTADO_ABRIENDO)
     return;
   detenerMotores();
@@ -126,8 +114,7 @@ void transicionAAbrir(String motivo)
   timerMotor.start();
 }
 
-void transicionACerrar(String motivo)
-{
+void transicionACerrar(String motivo) {
   if (estadoActual == ESTADO_REPOSO_CERRADO || estadoActual == ESTADO_CERRANDO)
     return;
   detenerMotores();
@@ -139,17 +126,13 @@ void transicionACerrar(String motivo)
   timerMotor.start();
 }
 
-void finalizarMovimientoMotor()
-{
+void finalizarMovimientoMotor() {
   detenerMotores();
   timerMotor.stop();
-  if (estadoActual == ESTADO_ABRIENDO)
-  {
+  if (estadoActual == ESTADO_ABRIENDO) {
     toldoAbierto = true;
     estadoActual = ESTADO_REPOSO_ABIERTO;
-  }
-  else if (estadoActual == ESTADO_CERRANDO)
-  {
+  } else if (estadoActual == ESTADO_CERRANDO) {
     toldoAbierto = false;
     estadoActual = ESTADO_REPOSO_CERRADO;
   }
@@ -157,8 +140,7 @@ void finalizarMovimientoMotor()
 }
 
 // TAREA PERIÓDICA DE SENSADO Y ENVÍO TCP
-void tareaSensadoYEnvioTCP()
-{
+void tareaSensadoYEnvioTCP() {
   ultimaLuz = analogRead(PIN_LDR);
   ultimaLluvia = analogRead(PIN_LLUVIA);
   float h = dht.readHumidity();
@@ -169,41 +151,28 @@ void tareaSensadoYEnvioTCP()
     ultimaTemp = t;
   ultimaFechaHora = obtenerFechaHoraActual();
 
-  if (modoAutomatico && (estadoActual == ESTADO_REPOSO_ABIERTO || estadoActual == ESTADO_REPOSO_CERRADO))
-  {
+  if (modoAutomatico && (estadoActual == ESTADO_REPOSO_ABIERTO || estadoActual == ESTADO_REPOSO_CERRADO)) {
     bool hayLluvia = (ultimaLluvia < umbralLluviaCerrar);
     bool hayHumedad = (ultimaHum >= umbralHumCerrar);
     bool hayLuz = (ultimaLuz >= umbralLuzAbrir);
 
-    if (hayLluvia || hayHumedad)
-    {
+    if (hayLluvia || hayHumedad) {
       motivoEstado = "LLUVIA_HUMEDAD";
       actualizarLED();
-      if (estadoActual == ESTADO_REPOSO_ABIERTO)
-      {
+      if (estadoActual == ESTADO_REPOSO_ABIERTO) {
         transicionACerrar("LLUVIA_HUMEDAD");
       }
-    }
-    else if (hayLuz)
-    {
-      if (estadoActual == ESTADO_REPOSO_CERRADO)
-      {
+    } else if (hayLuz) {
+      if (estadoActual == ESTADO_REPOSO_CERRADO) {
         transicionAAbrir("LUZ");
-      }
-      else
-      {
+      } else {
         motivoEstado = "LUZ";
         actualizarLED();
       }
-    }
-    else
-    {
-      if (estadoActual == ESTADO_REPOSO_ABIERTO)
-      {
+    } else {
+      if (estadoActual == ESTADO_REPOSO_ABIERTO) {
         transicionACerrar("OSCURIDAD");
-      }
-      else
-      {
+      } else {
         motivoEstado = "OSCURIDAD";
         actualizarLED();
       }
@@ -211,8 +180,7 @@ void tareaSensadoYEnvioTCP()
   }
 
   WiFiClient clienteTCP;
-  if (clienteTCP.connect(IP_SERVIDOR_PC, PUERTO_TCP))
-  {
+  if (clienteTCP.connect(IP_SERVIDOR_PC, PUERTO_TCP)) {
     String json = "{";
     json += "\"fecha_hora\":\"" + ultimaFechaHora + "\",";
     json += "\"luz\":" + String(ultimaLuz) + ",";
@@ -229,8 +197,7 @@ void tareaSensadoYEnvioTCP()
 }
 
 // SERVIDOR WEB (LITTLEFS) Y API-REST
-void handleGetEstado()
-{
+void handleGetEstado() {
   String json = "{";
   json += "\"fecha_hora\":\"" + ultimaFechaHora + "\",";
   json += "\"sensores\":{";
@@ -254,8 +221,7 @@ void handleGetEstado()
   server.send(200, "application/json", json);
 }
 
-void handlePostConfig()
-{
+void handlePostConfig() {
   if (server.hasArg("umbral_luz"))
     umbralLuzAbrir = server.arg("umbral_luz").toInt();
   if (server.hasArg("umbral_lluvia"))
@@ -265,29 +231,22 @@ void handlePostConfig()
   if (server.hasArg("duracion_recorrido"))
     duracionRecorrido = server.arg("duracion_recorrido").toInt();
 
-  if (server.hasArg("accion"))
-  {
+  if (server.hasArg("accion")) {
     String acc = server.arg("accion");
-    if (acc == "ABRIR")
-    {
+    if (acc == "ABRIR") {
       modoAutomatico = false;
       transicionAAbrir("MANUAL");
-    }
-    else if (acc == "CERRAR")
-    {
+    } else if (acc == "CERRAR") {
       modoAutomatico = false;
       transicionACerrar("MANUAL");
-    }
-    else if (acc == "AUTO")
-    {
+    } else if (acc == "AUTO") {
       modoAutomatico = true;
     }
   }
   handleGetEstado();
 }
 
-void setup()
-{
+void setup() {
   Serial.begin(115200);
   dht.begin();
 
@@ -302,14 +261,12 @@ void setup()
   detenerMotores();
   actualizarLED();
 
-  if (!LittleFS.begin(true))
-  {
+  if (!LittleFS.begin(true)) {
     Serial.println("Error montando LittleFS");
   }
 
   WiFi.begin(SSID_WIFI, PASS_WIFI);
-  while (WiFi.status() != WL_CONNECTED)
-  {
+  while (WiFi.status() != WL_CONNECTED) {
     delay(250);
     Serial.print(".");
   }
@@ -318,26 +275,26 @@ void setup()
   configTime(-7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
 
   server.serveStatic("/", LittleFS, "/index.html");
-  server.serveStatic("/style.css", LittleFS, "/style.css");
+  server.serveStatic("/styles.css", LittleFS, "/styles.css");
+  server.serveStatic("/app.js", LittleFS, "/app.js");
+  server.serveStatic("/escena_toldo.js", LittleFS, "/escena_toldo.js");
 
   server.on("/api/estado", HTTP_GET, handleGetEstado);
   server.on("/api/config", HTTP_POST, handlePostConfig);
   server.begin();
 }
 
-void loop()
-{
+void loop() {
   server.handleClient();
   timerSensado.update();
   timerMotor.update();
 
-  switch (estadoActual)
-  {
-  case ESTADO_REPOSO_CERRADO:
-  case ESTADO_REPOSO_ABIERTO:
-    break;
-  case ESTADO_ABRIENDO:
-  case ESTADO_CERRANDO:
-    break;
+  switch (estadoActual) {
+    case ESTADO_REPOSO_CERRADO:
+    case ESTADO_REPOSO_ABIERTO:
+      break;
+    case ESTADO_ABRIENDO:
+    case ESTADO_CERRANDO:
+      break;
   }
 }

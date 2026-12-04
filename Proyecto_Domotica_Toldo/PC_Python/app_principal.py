@@ -6,12 +6,12 @@ from datetime import datetime, timedelta
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
-IP_ESP32 = "http://IP_ESP32"
+IP_ESP32 = "http://192.168.100.31"
 
 DB_CONFIG = {
     "host": "localhost",
     "user": "root",
-    "password": "CONTRASEÑA_BD",
+    "password": "ITSON",
     "database": "domotica_toldo"
 }
 
