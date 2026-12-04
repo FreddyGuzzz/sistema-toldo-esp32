@@ -13,6 +13,12 @@ let chartHoverPoints = [];
 let escenaToldo = null;
 let pollTimerId = null;
 let estadoSeq = 0;
+let reportesAbortCtrl = null;
+let ultimaFirmaReportes = "";
+let tablaEventosDirty = true;
+let tablaMuestrasDirty = true;
+let elStatusPct = null;
+let elStageFill = null;
 
 const TRADUCCIONES = {
   EXTENDIDO: "Extendido",
@@ -68,6 +74,14 @@ function describirTemperatura(t) {
   return "fresco";
 }
 
+function sincronizarProgresoVisual(pct) {
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  if (!elStatusPct) elStatusPct = getEl("status-pct");
+  if (!elStageFill) elStageFill = getEl("stage-progress-fill");
+  if (elStatusPct) elStatusPct.textContent = `${Math.round(clamped)}%`;
+  if (elStageFill) elStageFill.style.width = `${clamped.toFixed(1)}%`;
+}
+
 // ---------------- ACTUALIZAR INTERFAZ PRINCIPAL ----------------
 function actualizarUI(data) {
   estadoActual = data;
@@ -75,6 +89,18 @@ function actualizarUI(data) {
   const actuadores = data.actuadores || {};
   const config = data.config || {};
   const fuente = data.fuente || {};
+
+  // Siempre actualizar el indicador de conexión en la barra superior
+  const esSimulador = !fuente.modo || fuente.modo === "SIMULADOR";
+  const conectado = fuente.conectado !== false;
+  const connInd = getEl("conn-indicator");
+  const connText = getEl("conn-text");
+  if (connInd) connInd.classList.toggle("offline", !conectado);
+  if (connText) {
+    connText.textContent = conectado
+      ? (esSimulador ? "Simulador conectado" : "ESP32 conectado")
+      : "ESP32 sin respuesta";
+  }
 
   const luz = sensores.luz ?? 0;
   const temp = Number(sensores.temperatura ?? 0);
@@ -90,7 +116,7 @@ function actualizarUI(data) {
     ? Math.max(0, Math.min(100, actuadores.progreso_toldo))
     : (extendido ? 100 : 0);
 
-  // 1. Alimentar escena Canvas 60fps
+  // 1. Alimentar escena Canvas 60fps (incluso si está pausada, guarda estado objetivo para al volver)
   if (escenaToldo) {
     escenaToldo.setEstado({
       progreso,
@@ -102,20 +128,14 @@ function actualizarUI(data) {
       lluvia,
       motorMoviendo: moviendo,
       direccionMotor: actuadores.direccion_motor || "DETENIDO",
+      velocidadMotor: Number(actuadores.velocidad_motor || 50.0),
       nodo: data.nodo || "SISTEMA_ESTABLE",
     });
   }
 
-  // 2. Conexión y fuente
-  const esSimulador = !fuente.modo || fuente.modo === "SIMULADOR";
-  const conectado = fuente.conectado !== false;
-  const connInd = getEl("conn-indicator");
-  const connText = getEl("conn-text");
-  if (connInd) connInd.classList.toggle("offline", !conectado);
-  if (connText) {
-    connText.textContent = conectado
-      ? (esSimulador ? "Simulador conectado" : "ESP32 conectado")
-      : "ESP32 sin respuesta";
+  // Si estamos en la pestaña Reportes, evitar trabajo innecesario de DOM en #tab-panel
+  if (tabActiva !== "panel") {
+    return;
   }
 
   const simLab = getEl("sim-lab");
@@ -153,8 +173,10 @@ function actualizarUI(data) {
   badgeModo.textContent = data.modo_automatico ? "Automático" : "Manual";
   badgeModo.classList.toggle("manual", !data.modo_automatico);
 
-  getEl("status-pct").textContent = `${progreso}%`;
-  getEl("stage-progress-fill").style.width = `${progreso}%`;
+  // Cuando el motor está detenido, garantizar valor final exacto; en movimiento lo lleva escenaToldo a 60 FPS 1:1
+  if (!moviendo || !escenaToldo) {
+    sincronizarProgresoVisual(progreso);
+  }
 
   // 4. Botones de control y aviso de modo manual en reglas
   const esAuto = !!data.modo_automatico;
@@ -251,7 +273,7 @@ function programarSiguientePoll(ms) {
 
 async function consultarEstado() {
   const seq = ++estadoSeq;
-  let proximoMs = 850;
+  let proximoMs = tabActiva === "reportes" ? 2500 : 850;
   try {
     const res = await fetch("/api/estado", { cache: "no-store" });
     if (!res.ok) throw new Error();
@@ -259,15 +281,15 @@ async function consultarEstado() {
     if (seq === estadoSeq) {
       actualizarUI(data);
     }
-    if (data?.actuadores?.motor_moviendo) {
-      proximoMs = 110;
+    if (tabActiva === "panel" && data?.actuadores?.motor_moviendo) {
+      proximoMs = 100;
     }
   } catch {
     const connInd = getEl("conn-indicator");
     if (connInd) connInd.classList.add("offline");
     const connText = getEl("conn-text");
     if (connText) connText.textContent = "Sin conexión";
-    proximoMs = 1500;
+    proximoMs = 1800;
   } finally {
     programarSiguientePoll(proximoMs);
   }
@@ -395,15 +417,38 @@ async function aplicarFuente() {
 }
 
 // ---------------- REPORTES POR PERIODO, GRÁFICAS E IMPRESIÓN CLARA ----------------
-async function cargarReportes(notificar = false) {
+async function cargarReportes(notificar = false, forzarRender = false) {
   try {
-    const res = await fetch(`/api/reportes?periodo=${encodeURIComponent(periodoActivo)}&limite=120`);
+    if (reportesAbortCtrl) {
+      reportesAbortCtrl.abort();
+    }
+    reportesAbortCtrl = new AbortController();
+    const res = await fetch(
+      `/api/reportes?periodo=${encodeURIComponent(periodoActivo)}&limite=120`,
+      { cache: "no-store", signal: reportesAbortCtrl.signal }
+    );
     if (!res.ok) throw new Error();
     const data = await res.json();
     reportesActuales = data;
-    renderizarReportes(data);
+
+    // Fingerprinting ligero: si los datos no cambiaron, NO tocar DOM ni redibujar canvas
+    const r = data.resumen || {};
+    const pol = data.politica_registro || {};
+    const muestras = data.muestras || [];
+    const eventos = data.eventos || [];
+    const ultM = muestras.length ? muestras[muestras.length - 1].timestamp : "";
+    const ultE = eventos.length ? eventos[eventos.length - 1].timestamp : "";
+    const firma = `${periodoActivo}|${r.total_muestras}|${eventos.length}|${ultM}|${ultE}|${pol.registros_evitados}|${r.tiempo_total_min}`;
+
+    if (forzarRender || firma !== ultimaFirmaReportes) {
+      ultimaFirmaReportes = firma;
+      tablaEventosDirty = true;
+      tablaMuestrasDirty = true;
+      renderizarReportes(data);
+    }
     if (notificar) showToast("Reportes actualizados");
-  } catch {
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
     if (notificar) showToast("No se pudieron cargar los reportes", true);
   }
 }
@@ -457,10 +502,14 @@ function renderizarReportes(data) {
     ? `Mínima ${Number(r.temp_min).toFixed(1)} °C · Máxima ${Number(r.temp_max).toFixed(1)} °C ${periodoCorto}.`
     : `Sin lecturas ${periodoCorto}.`;
 
-  renderizarTablaEventos(eventos);
-  renderizarTablaMuestras(muestras);
+  if (vistaTabla === "eventos") {
+    renderizarTablaEventos(eventos);
+    tablaEventosDirty = false;
+  } else {
+    renderizarTablaMuestras(muestras);
+    tablaMuestrasDirty = false;
+  }
   dibujarGraficaSeries(muestras);
-  renderizarReporteImpresion(data);
 }
 
 function renderizarReporteImpresion(data) {
@@ -692,9 +741,13 @@ function dibujarGraficaSeries(muestras) {
   const rect = canvas.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
 
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = rect.width * dpr;
-  canvas.height = rect.height * dpr;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const targetW = Math.round(rect.width * dpr);
+  const targetH = Math.round(rect.height * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
@@ -860,7 +913,15 @@ function bindEvents() {
       document.querySelectorAll(".tab-content").forEach((c) => {
         c.classList.toggle("active", c.id === `tab-${tabActiva}`);
       });
-      if (tabActiva === "reportes") cargarReportes(false);
+      if (tabActiva === "reportes") {
+        // Pausar la animación 60 FPS en segundo plano -> 0% lag en Reportes
+        if (escenaToldo) escenaToldo.pause();
+        cargarReportes(false, true);
+      } else {
+        if (escenaToldo) escenaToldo.resume();
+        if (estadoActual) actualizarUI(estadoActual);
+        consultarEstado();
+      }
     });
   });
 
@@ -942,7 +1003,7 @@ function bindEvents() {
   getEl("btn-print-rep").addEventListener("click", imprimirReporte);
   getEl("btn-reset-rep").addEventListener("click", reiniciarReportes);
 
-  // Switch tabla eventos / lecturas
+  // Switch tabla eventos / lecturas (renderizado bajo demanda)
   document.querySelectorAll("#table-view-switch .period-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       vistaTabla = btn.dataset.tview;
@@ -951,7 +1012,20 @@ function bindEvents() {
       });
       getEl("wrap-eventos").classList.toggle("hidden", vistaTabla !== "eventos");
       getEl("wrap-muestras").classList.toggle("hidden", vistaTabla !== "muestras");
+      if (reportesActuales) {
+        if (vistaTabla === "eventos" && tablaEventosDirty) {
+          renderizarTablaEventos(reportesActuales.eventos || []);
+          tablaEventosDirty = false;
+        } else if (vistaTabla === "muestras" && tablaMuestrasDirty) {
+          renderizarTablaMuestras(reportesActuales.muestras || []);
+          tablaMuestrasDirty = false;
+        }
+      }
     });
+  });
+
+  window.addEventListener("beforeprint", () => {
+    if (reportesActuales) renderizarReporteImpresion(reportesActuales);
   });
 
   // Tooltip de gráfica
@@ -994,12 +1068,14 @@ function bindEvents() {
 document.addEventListener("DOMContentLoaded", () => {
   const canvas = getEl("escena-toldo");
   if (canvas && window.EscenaToldo) {
-    escenaToldo = new window.EscenaToldo(canvas);
+    escenaToldo = new window.EscenaToldo(canvas, {
+      onProgressVisual: sincronizarProgresoVisual,
+    });
   }
   bindEvents();
   consultarEstado();
-  cargarReportes(false);
+  cargarReportes(false, false);
   setInterval(() => {
-    if (tabActiva === "reportes") cargarReportes(false);
-  }, 4500);
+    if (tabActiva === "reportes") cargarReportes(false, false);
+  }, 5000);
 });
