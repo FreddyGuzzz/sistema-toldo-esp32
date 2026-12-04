@@ -134,8 +134,10 @@ function adaptarRespuestaESP32(raw) {
   else if (motivoRaw === "MANUAL") motivoTexto = "Accionado manualmente por el usuario";
 
   return {
+    fecha_hora: raw.fecha_hora || ahoraTexto(),
     nodo,
     motivo: motivoTexto,
+    motivo_raw: motivoRaw,
     modo_automatico: modoRaw === "AUTO",
     fuente: { modo: "ESP32_REAL", conectado: true },
     sensores: {
@@ -158,7 +160,8 @@ function adaptarRespuestaESP32(raw) {
       umbral_luz: uLuz,
       umbral_lluvia: uLluvia,
       umbral_humedad: uHum,
-      duracion_recorrido: durRecorrido
+      duracion_recorrido: durRecorrido,
+      ip_pc: c.ip_pc || ""
     }
   };
 }
@@ -372,13 +375,26 @@ function actualizarUI(data) {
 
   const elLluvia = getEl("val-lluvia");
   if (lluvia) {
-    const etiqueta = intensidadLluvia === 1 ? "1 gota" : (intensidadLluvia === 2 ? "Llovizna" : "Lluvia fuerte");
-    elLluvia.textContent = `${etiqueta} (${sensores.lluvia_raw})`;
+    const etiqueta = intensidadLluvia === 1 ? "1 gota" : (intensidadLluvia === 2 ? "Llovizna ahora" : "Lluvia fuerte");
+    elLluvia.textContent = etiqueta;
   } else {
-    elLluvia.textContent = `Sin lluvia (${sensores.lluvia_raw})`;
+    elLluvia.textContent = "Sin lluvia";
   }
   elLluvia.classList.toggle("wet", lluvia);
   getEl("card-sensores").classList.toggle("alerta-lluvia", lluvia);
+
+  const elHwLluvia = getEl("hw-lluvia-raw");
+  if (elHwLluvia) elHwLluvia.textContent = `${sensores.lluvia_raw} / 4095`;
+  const elHwEstado = getEl("hw-estado-raw");
+  if (elHwEstado) elHwEstado.textContent = `${actuadores.estado_raw || "--"} (${data.modo_automatico ? "AUTO" : "MANUAL"})`;
+  const elHwMotivo = getEl("hw-motivo-raw");
+  if (elHwMotivo) elHwMotivo.textContent = `Motivo interno: ${data.motivo_raw || "--"}`;
+  const elHwFecha = getEl("hw-fecha-hora");
+  if (elHwFecha) elHwFecha.textContent = data.fecha_hora || ahoraTexto();
+  const elHwTcp = getEl("hw-tcp-dest");
+  if (elHwTcp && config.ip_pc) {
+    elHwTcp.textContent = `Destino TCP 5000 (MySQL): ${config.ip_pc}`;
+  }
 
   const ledDot = getEl("led-dot");
   const valLed = getEl("val-led");
@@ -920,6 +936,20 @@ function bindEvents() {
     });
   });
 
+  document.querySelectorAll(".subtab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.subtab;
+      document.querySelectorAll(".subtab-btn").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      document.querySelectorAll(".subtab-pane").forEach((p) => {
+        p.classList.toggle("active", p.dataset.pane === target);
+      });
+    });
+  });
+
   getEl("btn-extender").addEventListener("click", () => enviarControl("EXTENDER"));
   getEl("btn-retraer").addEventListener("click", () => enviarControl("RETRAER"));
   getEl("btn-auto").addEventListener("click", () => enviarControl("AUTO"));
@@ -927,7 +957,7 @@ function bindEvents() {
   document.querySelectorAll(".preset-link[data-lluvia]").forEach((btn) => {
     btn.addEventListener("click", () => {
       getEl("in-lluvia").value = btn.dataset.lluvia;
-      showToast(`Sensibilidad ajustada a ${btn.dataset.lluvia}. Pulsa Guardar ajustes en ESP32.`);
+      showToast(`Sensibilidad ajustada a ${btn.dataset.lluvia}. Pulsa Guardar ajustes.`);
     });
   });
 

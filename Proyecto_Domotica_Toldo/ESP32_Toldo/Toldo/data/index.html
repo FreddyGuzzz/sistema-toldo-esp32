@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Control de Toldo Inteligente — ESP32</title>
+  <title>Control de Toldo Inteligente</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231f4e79'/%3E%3Cpath d='M5 12h22l-2 7H7z' fill='%23ffffff'/%3E%3Cpath d='M8 23h16' stroke='%2393c5fd' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/styles.css?v=5">
 </head>
 <body>
   <!-- Barra superior sobria -->
@@ -64,18 +64,18 @@
           </div>
         </section>
 
-        <!-- COLUMNA DERECHA: Clima actual + Reglas del modo automático en ESP32 -->
+        <!-- COLUMNA DERECHA: Clima actual + Panel limpio con 2 pestañas (Reglas / Estado del equipo) -->
         <aside class="col-stack">
           <section class="surface block-card" id="card-sensores">
             <div class="card-head">
-              <h2>Clima actual (ESP32)</h2>
+              <h2>Clima actual</h2>
               <span class="rain-pill" id="val-lluvia">Sin lluvia</span>
             </div>
 
             <div class="meters-list">
               <div class="meter-block">
                 <div class="meter-row">
-                  <span>Temperatura (DHT11)</span>
+                  <span>Temperatura</span>
                   <strong id="val-temp">-- °C</strong>
                 </div>
                 <div class="meter-track">
@@ -86,23 +86,23 @@
 
               <div class="meter-block">
                 <div class="meter-row">
-                  <span>Luz solar (LDR)</span>
+                  <span>Luz solar</span>
                   <strong id="val-luz">-- / 4095</strong>
                 </div>
                 <div class="meter-track">
                   <div class="meter-fill fill-sun" id="bar-luz"></div>
-                  <div class="meter-limit" id="mark-luz" title="Umbral configurado"></div>
+                  <div class="meter-limit" id="mark-luz" title="Límite configurado"></div>
                 </div>
               </div>
 
               <div class="meter-block">
                 <div class="meter-row">
-                  <span>Humedad (DHT11)</span>
+                  <span>Humedad</span>
                   <strong id="val-hum">--%</strong>
                 </div>
                 <div class="meter-track">
                   <div class="meter-fill fill-hum" id="bar-hum"></div>
-                  <div class="meter-limit" id="mark-hum" title="Umbral configurado"></div>
+                  <div class="meter-limit" id="mark-hum" title="Límite configurado"></div>
                 </div>
               </div>
             </div>
@@ -114,58 +114,86 @@
           </section>
 
           <section class="surface block-card editable-card config-card no-print">
-            <div class="card-head">
-              <div>
-                <h2>Reglas del modo automático</h2>
-                <p class="card-sub">Configura los umbrales directamente en la memoria activa del ESP32.</p>
-              </div>
-              <span class="section-tag tag-edit">ESP32</span>
+            <div class="subtabs-bar" role="tablist" aria-label="Herramientas del ESP32">
+              <button type="button" class="subtab-btn active" id="subtab-btn-reglas" data-subtab="reglas" role="tab" aria-selected="true">Reglas automáticas</button>
+              <button type="button" class="subtab-btn" id="subtab-btn-equipo" data-subtab="equipo" role="tab" aria-selected="false">Estado del equipo</button>
             </div>
 
-            <div class="manual-notice hidden" id="manual-rules-notice">
-              Modo manual activo: pulsa <strong>Modo automático</strong> para aplicar estas reglas.
-            </div>
-
-            <div class="settings-list">
-              <div class="setting-row">
-                <div class="setting-info">
-                  <label for="in-duracion">Duración recorrido motor (ms)</label>
-                  <div class="range-guide">Tiempo de giro del puente H L298N (500 a 30000 ms).</div>
-                </div>
-                <input type="number" id="in-duracion" min="500" max="30000" step="100" value="2000">
+            <!-- Sub-pestaña A: Reglas automáticas en el ESP32 -->
+            <div class="subtab-pane active" id="pane-reglas" data-pane="reglas">
+              <div class="manual-notice hidden" id="manual-rules-notice">
+                Modo manual activo: pulsa <strong>Modo automático</strong> para aplicar estas reglas.
               </div>
 
-              <div class="setting-row">
-                <div class="setting-info">
-                  <label for="in-luz">Umbral de luz solar (0 a 4095)</label>
-                  <div class="range-guide">0–500 nublado · 600–1999 suave · 2000–4095 sol intenso.</div>
-                </div>
-                <input type="number" id="in-luz" min="0" max="4095" step="50" value="2000">
-              </div>
-
-              <div class="setting-row">
-                <div class="setting-info">
-                  <label for="in-hum">Umbral de humedad (%)</label>
-                  <div class="range-guide">30–55% seco · 60–75% húmedo · 76%+: humedad alta.</div>
-                </div>
-                <input type="number" id="in-hum" min="10" max="100" step="1" value="60">
-              </div>
-
-              <div class="setting-row setting-rain">
-                <div class="setting-info">
-                  <label for="in-lluvia">Sensibilidad a la lluvia YL-83 (0 a 4095)</label>
-                  <div class="range-guide">3500–3800: 1 gota · 2500–3400: llovizna · &lt;1500: fuerte.</div>
-                  <div class="rain-presets">
-                    <button type="button" class="preset-link" data-lluvia="3600">1 gota (3600)</button>
-                    <button type="button" class="preset-link" data-lluvia="2800">Llovizna (2800)</button>
-                    <button type="button" class="preset-link" data-lluvia="1500">Fuerte (1500)</button>
+              <div class="settings-list">
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <label for="in-duracion">Duración del motor (ms)</label>
+                    <div class="range-guide">Tiempo de recorrido del puente H L298N (500 a 30000 ms).</div>
                   </div>
+                  <input type="number" id="in-duracion" min="500" max="30000" step="100" value="2000">
                 </div>
-                <input type="number" id="in-lluvia" min="200" max="4000" step="50" value="2500">
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <label for="in-luz">Límite de luz solar (0 a 4095)</label>
+                    <div class="range-guide">0–500 nublado · 600–1999 suave · 2000–4095 intenso.</div>
+                  </div>
+                  <input type="number" id="in-luz" min="0" max="4095" step="50" value="2000">
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <label for="in-hum">Límite de humedad (%)</label>
+                    <div class="range-guide">30–55% seco · 60–75% húmedo · 76%+: humedad alta.</div>
+                  </div>
+                  <input type="number" id="in-hum" min="10" max="100" step="1" value="60">
+                </div>
+
+                <div class="setting-row setting-rain">
+                  <div class="setting-info">
+                    <label for="in-lluvia">Sensibilidad a la lluvia (0 a 4095)</label>
+                    <div class="range-guide">3500–3800: 1 gota · 2500–3400: llovizna · &lt;1500: fuerte.</div>
+                    <div class="rain-presets">
+                      <button type="button" class="preset-link" data-lluvia="3600">1 gota (3600)</button>
+                      <button type="button" class="preset-link" data-lluvia="2800">Llovizna (2800)</button>
+                      <button type="button" class="preset-link" data-lluvia="1500">Fuerte (1500)</button>
+                    </div>
+                  </div>
+                  <input type="number" id="in-lluvia" min="200" max="4000" step="50" value="2500">
+                </div>
               </div>
+
+              <button type="button" class="btn btn-primary save-btn" id="btn-guardar-config">Guardar ajustes</button>
             </div>
 
-            <button type="button" class="btn btn-primary save-btn" id="btn-guardar-config">Guardar ajustes en ESP32</button>
+            <!-- Sub-pestaña B: Diagnóstico en vivo del hardware ESP32 -->
+            <div class="subtab-pane" id="pane-equipo" data-pane="equipo">
+              <p class="card-sub">Lecturas directas y estado interno reportado por el microcontrolador ESP32.</p>
+              <div class="sim-sliders sim-sliders-vertical">
+                <div class="slider-col">
+                  <div class="slider-label-row">
+                    <span>Sensor de lluvia (YL-83 ADC)</span>
+                    <strong id="hw-lluvia-raw">-- / 4095</strong>
+                  </div>
+                  <div class="range-guide">Valores bajos indican agua sobre la placa conductiva.</div>
+                </div>
+                <div class="slider-col">
+                  <div class="slider-label-row">
+                    <span>Estado físico del toldo</span>
+                    <strong id="hw-estado-raw">--</strong>
+                  </div>
+                  <div class="range-guide" id="hw-motivo-raw">Motivo: --</div>
+                </div>
+                <div class="slider-col">
+                  <div class="slider-label-row">
+                    <span>Reloj y respaldo histórico</span>
+                    <strong id="hw-fecha-hora">--</strong>
+                  </div>
+                  <div class="range-guide" id="hw-tcp-dest">Telemetría enviada cada 2.5 s por TCP puerto 5000 hacia MySQL.</div>
+                </div>
+              </div>
+            </div>
           </section>
         </aside>
 
@@ -399,7 +427,7 @@
 
   <div class="toast-container no-print" id="toast-container"></div>
 
-  <script src="/escena_toldo.js"></script>
-  <script src="/app.js"></script>
+  <script src="/escena_toldo.js?v=5"></script>
+  <script src="/app.js?v=5"></script>
 </body>
 </html>
