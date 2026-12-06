@@ -6,26 +6,33 @@ WiFiManagerESP::WiFiManagerESP(const char* ssid, const char* password, const cha
 void WiFiManagerESP::connectToWiFi() {
     int attempts = 0;
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.setAutoReconnect(true);
+    WiFi.persistent(false);
+    WiFi.setTxPower(WIFI_POWER_15dBm);
     WiFi.begin(_ssid, _password);
 
     Serial.print("Conectando a WiFi");
-    while (WiFi.status() != WL_CONNECTED && attempts < 10) {
-        delay(1000);
+    while (WiFi.status() != WL_CONNECTED && attempts < 18) {
+        delay(500);
         Serial.print(".");
         attempts++;
     }
     Serial.println();
 
     if (WiFi.status() == WL_CONNECTED) {
+        WiFi.setSleep(false);
         Serial.print("Conectado a la red: ");
         Serial.println(WiFi.SSID());
         getWiFiInfo();
 
         if (!checkInternetAccess()) {
-            authenticateCaptivePortal();
+            bool authOk = authenticateCaptivePortal();
+            Serial.print("Portal cautivo autenticado: ");
+            Serial.println(authOk ? "SI" : "NO");
         }
     } else {
-        Serial.println("Error: No se pudo conectar a WiFi.");
+        Serial.println("Aviso: No se pudo conectar a WiFi STA en el tiempo limite.");
     }
 }
 
@@ -67,11 +74,6 @@ bool WiFiManagerESP::checkInternetAccess() {
 }
 
 bool WiFiManagerESP::authenticateCaptivePortal() {
-    if (checkInternetAccess()) {
-        Serial.println("Ya hay acceso a Internet, no es necesario autenticarse.");
-        return true;
-    }
-
     Serial.println("Autenticando en portal cautivo...");
 
     WiFiClientSecure tls;
@@ -84,7 +86,7 @@ bool WiFiManagerESP::authenticateCaptivePortal() {
     // Datos POST (ajústalos si el portal cambia parámetros)
     String postData = "mode=191&username=" + String(_username)
                     + "&password=" + String(_pass)
-                    + "&a=1743186843048&producttype=0";
+                    + "&a=" + String(millis()) + "&producttype=0";
 
     // HTTPS con puerto 8090
     const char* loginURL = "https://captiveportalnai.itson.edu.mx:8090/login.xml";
@@ -103,8 +105,9 @@ bool WiFiManagerESP::authenticateCaptivePortal() {
     if (httpResponseCode > 0) {
         Serial.print("Código HTTP: ");
         Serial.println(httpResponseCode);
-        Serial.println("Respuesta del portal:");
-        Serial.println(response);
+        // No se imprime el body completo (evita fugas de datos de sesion)
+        Serial.print("Longitud respuesta portal: ");
+        Serial.println(response.length());
     } else {
         Serial.print("Error en la autenticación: ");
         Serial.println(httpResponseCode);
