@@ -2,6 +2,7 @@ from collections import deque
 import csv
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import mimetypes
 import os
@@ -53,6 +54,7 @@ EVENTS_CSV_HEADERS = [
 PERFILES_VALIDOS = {"PROTECCION_TOTAL", "SECADO_SOLAR"}
 MODOS_FUENTE_VALIDOS = {"SIMULADOR", "ESP32_REAL"}
 PERIODOS_VALIDOS = {"hoy", "semana", "mes", "todo"}
+MAX_CONTENT_LENGTH = 65536  # Tope de 64 KB para cuerpos POST
 
 MOTOR_TICK_SEG = 0.04
 MOTOR_VELOCIDAD_PCT_SEG = 50.0  # 100% / 2.0s exactos con reloj monotónico (sin jitter Windows)
@@ -91,11 +93,86 @@ def _parse_bool(valor, default=False):
     return default
 
 
+class PayloadTooLargeError(ValueError):
+    """Error lanzado cuando Content-Length supera MAX_CONTENT_LENGTH (64 KB)."""
+
+
+def _perfil_a_desktop(valor):
+    up = str(valor or "").strip().upper()
+    if up in {"SECADO", "SECADO_SOLAR"}:
+        return "SECADO_SOLAR"
+    if up in {"CONFORT", "PROTECCION_TOTAL"}:
+        return "PROTECCION_TOTAL"
+    return None
+
+
+def _perfil_a_esp32(valor):
+    up = str(valor or "").strip().upper()
+    if up in {"SECADO", "SECADO_SOLAR"}:
+        return "SECADO"
+    if up in {"CONFORT", "PROTECCION_TOTAL"}:
+        return "CONFORT"
+    return None
+
+
 def _normalizar_url(url):
     limpia = (url or "").strip().rstrip("/")
     if limpia and not limpia.startswith(("http://", "https://")):
         limpia = "http://" + limpia
     return limpia
+
+
+def _validar_url_lan(url):
+    """Valida que la URL apunte exclusivamente a red local privada, loopback o mDNS (.local)."""
+    if not url:
+        raise ValueError("esp32_url no puede estar vacía")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("Esquema de URL no permitido (solo http o https)")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("URL de ESP32 inválida: falta host")
+    if host == "localhost" or host.endswith(".local"):
+        return url
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise ValueError(
+            "URL rechazada (anti-SSRF): solo se permiten IPs privadas LAN, localhost o hosts .local"
+        ) from exc
+    # Bloquear metadatos cloud (169.254.169.254) aunque sea link-local
+    if str(ip) == "169.254.169.254":
+        raise ValueError("Dirección de metadatos no permitida")
+    if not (ip.is_private or ip.is_loopback or ip.is_link_local):
+        raise ValueError("URL rechazada (anti-SSRF): solo se permiten IPs de red privada/local")
+    return url
+
+
+def _escribir_csv_atomico(ruta, headers, filas):
+    """Escritura atómica de CSV mediante archivo .tmp + os.replace()."""
+    directorio = os.path.dirname(ruta)
+    if directorio:
+        os.makedirs(directorio, exist_ok=True)
+    tmp_path = f"{ruta}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(headers)
+            for fila in filas:
+                writer.writerow(fila)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, ruta)
+    except OSError:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 class SimuladorToldo:
@@ -121,18 +198,26 @@ class SimuladorToldo:
             "umbral_temp": 30.0,
             "umbral_lluvia": 2500,
             "umbral_humedad": 60.0,
+            "duracion_recorrido": 2000,
             "modo_automatico": True,
             "perfil_auto": "PROTECCION_TOTAL",
+            "pin_activo": False,
+            "ip_pc": "127.0.0.1",
             "toldo": "EN_REPOSO",
             "objetivo_toldo": "EN_REPOSO",
-            "progreso_toldo": 0,
+            "progreso_toldo": 0.0,
             "motor_moviendo": False,
             "direccion_motor": "DETENIDO",
             "nodo": "SISTEMA_ESTABLE",
             "led_color": "VERDE",
+            "regla_activa": "OSCURIDAD",
             "motivo": "Clima tranquilo: el toldo permanece recogido",
             "auto_variacion": True,
+            "ciclos_motor": 0,
+            "prealerta_tormenta": False,
         }
+        self._pin_seguridad = os.environ.get("TOLDO_PIN", "2026").strip() or "2026"
+        self._inicio_monotonic = time.monotonic()
 
         self.fuente = {
             "modo": "SIMULADOR",
@@ -149,6 +234,7 @@ class SimuladorToldo:
             "alertas_lluvia": 0,
         }
         self._ultimo_estado_remoto = None
+        self._esp32_fallos_consecutivos = 0
         self._ultima_muestra_guardada = None
         self._ultimo_registro_ts = None
         self._registros_omitidos = 0
@@ -204,11 +290,8 @@ class SimuladorToldo:
             with self.events_csv_lock:
                 try:
                     if compactar_eventos and eventos_snap is not None:
-                        with open(self.events_csv_path, "w", encoding="utf-8", newline="") as f:
-                            writer = csv.writer(f)
-                            writer.writerow(EVENTS_CSV_HEADERS)
-                            for ev in eventos_snap[-MAX_EVENTS_ROWS:]:
-                                writer.writerow([ev[col] for col in EVENTS_CSV_HEADERS])
+                        filas = [[ev[col] for col in EVENTS_CSV_HEADERS] for ev in eventos_snap[-MAX_EVENTS_ROWS:]]
+                        _escribir_csv_atomico(self.events_csv_path, EVENTS_CSV_HEADERS, filas)
                     else:
                         necesita_header = (
                             not os.path.isfile(self.events_csv_path)
@@ -258,6 +341,7 @@ class SimuladorToldo:
             if self.estado["progreso_toldo"] < 100:
                 self.estado["motor_moviendo"] = True
                 self.estado["direccion_motor"] = "EXTENDIENDO"
+                self.estado["ciclos_motor"] = self.estado.get("ciclos_motor", 0) + 1
                 self._last_motor_ts = time.monotonic()
             else:
                 self.estado["motor_moviendo"] = False
@@ -272,6 +356,7 @@ class SimuladorToldo:
             if self.estado["progreso_toldo"] > 0:
                 self.estado["motor_moviendo"] = True
                 self.estado["direccion_motor"] = "RETRAYENDO"
+                self.estado["ciclos_motor"] = self.estado.get("ciclos_motor", 0) + 1
                 self._last_motor_ts = time.monotonic()
             else:
                 self.estado["motor_moviendo"] = False
@@ -287,7 +372,8 @@ class SimuladorToldo:
 
         if e["lluvia"] or clima_humedo:
             e["nodo"] = "PROTECCION_LLUVIA"
-            e["led_color"] = "AZUL"
+            led_auto = "AZUL"
+            regla_auto = "LLUVIA" if e["lluvia"] else "HUMEDAD"
             objetivo_auto = "EXTENDIDO"
             if e["lluvia"] and clima_humedo:
                 motivo_auto = (
@@ -303,11 +389,12 @@ class SimuladorToldo:
                 )
         elif luz >= u_luz or temp >= u_temp:
             e["nodo"] = "CONFORT_SOLAR"
-            e["led_color"] = "ROJO"
             mucha_luz = luz >= u_luz
             mucho_calor = temp >= u_temp
             secado = e["perfil_auto"] == "SECADO_SOLAR"
             objetivo_auto = "EN_REPOSO" if secado else "EXTENDIDO"
+            led_auto = "VERDE" if secado else "AMBAR"
+            regla_auto = "LUZ" if secado else "CALOR_SOLAR"
             accion_txt = (
                 "toldo recogido para secar la ropa"
                 if secado
@@ -321,15 +408,24 @@ class SimuladorToldo:
                 motivo_auto = f"Luz solar intensa ({luz} >= {u_luz}): {accion_txt}"
         else:
             e["nodo"] = "SISTEMA_ESTABLE"
-            e["led_color"] = "VERDE"
+            led_auto = "VERDE"
+            regla_auto = "LUZ" if luz >= max(250, u_luz // 2) else "OSCURIDAD"
             objetivo_auto = "EN_REPOSO"
             motivo_auto = "Clima tranquilo: el toldo permanece recogido"
 
         if e["modo_automatico"]:
             e["motivo"] = motivo_auto
+            e["led_color"] = led_auto
+            e["regla_activa"] = regla_auto
             self._aplicar_objetivo_toldo_locked(objetivo_auto)
         else:
-            e["motivo"] = f"Control manual activo ({e['toldo']})"
+            if e.get("regla_activa") == "PARO_EMERGENCIA":
+                e["led_color"] = "ROJO"
+                e["motivo"] = "Paro de emergencia activo: motor detenido por seguridad"
+            else:
+                e["regla_activa"] = "MANUAL"
+                e["led_color"] = "ROJO" if e["toldo"] == "EXTENDIDO" else "VERDE"
+                e["motivo"] = f"Control manual activo ({e['toldo']})"
 
     def _fluctuar_sensores_locked(self):
         e = self.estado
@@ -362,7 +458,9 @@ class SimuladorToldo:
 
         dt = max(0.001, min(0.25, ahora - self._last_motor_ts))
         self._last_motor_ts = ahora
-        delta = dt * MOTOR_VELOCIDAD_PCT_SEG
+        dur_ms = max(500, int(e.get("duracion_recorrido", 2000)))
+        vel_pct_seg = 100000.0 / float(dur_ms)
+        delta = dt * vel_pct_seg
 
         if e["objetivo_toldo"] == "EXTENDIDO":
             e["progreso_toldo"] = round(min(100.0, float(e["progreso_toldo"]) + delta), 1)
@@ -384,7 +482,11 @@ class SimuladorToldo:
     def _construir_estado_locked(self):
         e = self.estado
         f = self.fuente
+        dur_ms = max(500, int(e.get("duracion_recorrido", 2000)))
+        vel_pct_seg = round(100000.0 / float(dur_ms), 1)
+        uptime_s = int(max(0, time.monotonic() - self._inicio_monotonic))
         return {
+            "fecha_hora": self._ahora_iso(),
             "modo_automatico": e["modo_automatico"],
             "perfil_auto": e["perfil_auto"],
             "nodo": e["nodo"],
@@ -394,23 +496,48 @@ class SimuladorToldo:
                 "temperatura": e["temperatura"],
                 "humedad": e["humedad"],
                 "lluvia": e["lluvia"],
+                "lluvia_confirmada": e["lluvia"],
                 "lluvia_raw": e["lluvia_raw"],
                 "intensidad_lluvia": e.get("intensidad_lluvia", 3 if e["lluvia"] else 0),
+                "dht_ok": True,
+                "ldr_ok": True,
+                "lluvia_ok": True,
             },
             "actuadores": {
                 "toldo": e["toldo"],
                 "motor_moviendo": e["motor_moviendo"],
                 "direccion_motor": e["direccion_motor"],
                 "progreso_toldo": round(float(e["progreso_toldo"]), 1),
-                "velocidad_motor": MOTOR_VELOCIDAD_PCT_SEG if e["motor_moviendo"] else 0.0,
+                "velocidad_motor": vel_pct_seg if e["motor_moviendo"] else 0.0,
                 "led_color": e["led_color"],
+                "regla_activa": e.get("regla_activa", "MANUAL" if not e["modo_automatico"] else "OSCURIDAD"),
             },
             "config": {
                 "umbral_luz": e["umbral_luz"],
                 "umbral_temp": e["umbral_temp"],
                 "umbral_lluvia": e["umbral_lluvia"],
                 "umbral_humedad": e["umbral_humedad"],
+                "duracion_recorrido": dur_ms,
                 "perfil_auto": e["perfil_auto"],
+                "pin_activo": bool(e.get("pin_activo", False)),
+                "ip_pc": str(e.get("ip_pc", "127.0.0.1")),
+            },
+            "sistema": {
+                "prealerta_tormenta": bool(e.get("prealerta_tormenta", False)),
+                "ip": HOST,
+                "mdns": "toldo.local",
+                "ciclos_motor": int(e.get("ciclos_motor", 0)),
+                "rssi": -42,
+                "free_heap_kb": 210,
+                "uptime_s": uptime_s,
+                "reset_reason": "SIMULADOR",
+                "dht_ok": True,
+                "ldr_ok": True,
+                "lluvia_ok": True,
+                "modo_ap": False,
+                "ntp_sync": True,
+                "tcp_ok": True,
+                "tcp_cola": 0,
             },
             "fuente": {
                 "modo": f["modo"],
@@ -425,20 +552,28 @@ class SimuladorToldo:
         sensores = raw.get("sensores") if isinstance(raw.get("sensores"), dict) else {}
         actuadores = raw.get("actuadores") if isinstance(raw.get("actuadores"), dict) else {}
         config = raw.get("config") if isinstance(raw.get("config"), dict) else {}
+        sistema = raw.get("sistema") if isinstance(raw.get("sistema"), dict) else {}
 
         umbral_luz = int(config.get("umbral_luz", 2000))
         umbral_temp = float(config.get("umbral_temp", 30.0))
         umbral_lluvia = int(config.get("umbral_lluvia", 2500))
         umbral_humedad = round(float(config.get("umbral_humedad", 60.0)), 1)
+        duracion_rec = max(500, int(config.get("duracion_recorrido", 2000)))
+        pin_activo = _parse_bool(config.get("pin_activo", False))
+        ip_pc = str(config.get("ip_pc", ""))
 
-        # Compatibilidad dual: main.cpp (lluvia bool) y Toldo.ino (lluvia ADC entero 0..4095)
+        # Compatibilidad dual: main.cpp (lluvia bool) y Toldo.ino (lluvia ADC entero 0..4095 + lluvia_confirmada)
         es_toldo_ino = "estado_toldo" in actuadores and "toldo" not in actuadores
         raw_lluvia_val = sensores.get("lluvia", raw.get("lluvia", False))
-        if isinstance(raw_lluvia_val, (int, float)) and not isinstance(raw_lluvia_val, bool) and raw_lluvia_val > 1:
-            lluvia_raw = int(raw_lluvia_val)
-            lluvia = lluvia_raw < umbral_lluvia
+        es_adc_numerico = isinstance(raw_lluvia_val, (int, float)) and not isinstance(raw_lluvia_val, bool)
+        if es_adc_numerico and (es_toldo_ino or raw_lluvia_val > 1):
+            lluvia_raw = max(0, min(4095, int(raw_lluvia_val)))
+            if "lluvia_confirmada" in sensores:
+                lluvia = _parse_bool(sensores.get("lluvia_confirmada"))
+            else:
+                lluvia = lluvia_raw < umbral_lluvia
         else:
-            lluvia = _parse_bool(raw_lluvia_val)
+            lluvia = _parse_bool(sensores.get("lluvia_confirmada", raw_lluvia_val))
             lluvia_raw = int(sensores.get("lluvia_raw", 950 if lluvia else 3950))
 
         if not lluvia:
@@ -453,26 +588,37 @@ class SimuladorToldo:
         luz = int(sensores.get("luz", raw.get("luz", 0)))
         temperatura = round(float(sensores.get("temperatura", raw.get("temperatura", 0.0))), 1)
         humedad = round(float(sensores.get("humedad", raw.get("humedad", 45.0))), 1)
+        dht_ok = _parse_bool(sensores.get("dht_ok", sistema.get("dht_ok", True)), default=True)
+        ldr_ok = _parse_bool(sensores.get("ldr_ok", sistema.get("ldr_ok", True)), default=True)
+        lluvia_ok = _parse_bool(sensores.get("lluvia_ok", sistema.get("lluvia_ok", True)), default=True)
 
-        perfil_auto = config.get("perfil_auto", raw.get("perfil_auto", "PROTECCION_TOTAL"))
-        if perfil_auto not in PERFILES_VALIDOS:
-            perfil_auto = "PROTECCION_TOTAL"
+        # Mapeo bidireccional limpio: SECADO <-> SECADO_SOLAR y CONFORT <-> PROTECCION_TOTAL
+        perfil_raw = config.get("perfil_auto", raw.get("perfil_auto", "PROTECCION_TOTAL"))
+        perfil_auto = _perfil_a_desktop(perfil_raw) or "PROTECCION_TOTAL"
+
+        motivo_up = str(actuadores.get("motivo", raw.get("motivo", ""))).strip().upper()
+        regla_activa = str(
+            actuadores.get("regla_activa")
+            or ("PARO_EMERGENCIA" if motivo_up == "PARO_EMERGENCIA" else ("MANUAL" if motivo_up == "MANUAL" else "OSCURIDAD"))
+        ).strip().upper()
 
         if "nodo" in raw:
             nodo = raw["nodo"]
-        elif lluvia or humedad >= umbral_humedad:
+        elif lluvia or humedad >= umbral_humedad or motivo_up == "LLUVIA_HUMEDAD":
             nodo = "PROTECCION_LLUVIA"
-        elif luz >= umbral_luz or temperatura >= umbral_temp:
+        elif motivo_up == "CALOR_SOLAR" or luz >= umbral_luz or temperatura >= umbral_temp:
             nodo = "CONFORT_SOLAR"
         else:
             nodo = "SISTEMA_ESTABLE"
 
         led_por_nodo = {
             "PROTECCION_LLUVIA": "AZUL",
-            "CONFORT_SOLAR": "ROJO",
+            "CONFORT_SOLAR": "AMBAR",
             "SISTEMA_ESTABLE": "VERDE",
         }
-        led_color = actuadores.get("led_color", led_por_nodo.get(nodo, "VERDE"))
+        led_color = str(actuadores.get("led_color", led_por_nodo.get(nodo, "VERDE"))).strip().upper()
+        if led_color not in {"VERDE", "AMBAR", "AZUL", "ROJO"}:
+            led_color = led_por_nodo.get(nodo, "VERDE")
 
         toldo_raw = actuadores.get("toldo", actuadores.get("estado_toldo", raw.get("toldo", "EN_REPOSO")))
         toldo_up = str(toldo_raw).strip().upper()
@@ -484,10 +630,25 @@ class SimuladorToldo:
         else:
             toldo = "EN_REPOSO"
 
-        motor_moviendo = _parse_bool(actuadores.get("motor_moviendo", False))
-        direccion_motor = actuadores.get("direccion_motor", "DETENIDO")
+        if "motor_moviendo" in actuadores:
+            motor_moviendo = _parse_bool(actuadores.get("motor_moviendo", False))
+        else:
+            motor_moviendo = toldo_up in {"ABRIENDO", "CERRANDO"}
+        if "direccion_motor" in actuadores:
+            direccion_motor = str(actuadores.get("direccion_motor", "DETENIDO")).strip().upper()
+            if direccion_motor == "RECOGIENDO":
+                direccion_motor = "RETRAYENDO"
+        elif toldo_up == "CERRANDO":
+            direccion_motor = "EXTENDIENDO"
+        elif toldo_up == "ABRIENDO":
+            direccion_motor = "RETRAYENDO"
+        else:
+            direccion_motor = "DETENIDO"
         progreso_toldo = float(
             actuadores.get("progreso_toldo", 100 if toldo == "EXTENDIDO" else 0)
+        )
+        velocidad_motor = float(
+            actuadores.get("velocidad_motor", (100000.0 / duracion_rec) if motor_moviendo else 0.0)
         )
         if "modo_automatico" in raw:
             modo_automatico = _parse_bool(raw.get("modo_automatico", True), default=True)
@@ -498,6 +659,7 @@ class SimuladorToldo:
         motivo = raw.get("motivo") or actuadores.get("motivo") or f"Estado sincronizado desde ESP32 ({nodo})"
 
         return {
+            "fecha_hora": str(raw.get("fecha_hora") or self._ahora_iso()),
             "modo_automatico": modo_automatico,
             "perfil_auto": perfil_auto,
             "nodo": nodo,
@@ -507,22 +669,48 @@ class SimuladorToldo:
                 "temperatura": temperatura,
                 "humedad": humedad,
                 "lluvia": lluvia,
+                "lluvia_confirmada": lluvia,
                 "lluvia_raw": lluvia_raw,
                 "intensidad_lluvia": intensidad_lluvia,
+                "dht_ok": dht_ok,
+                "ldr_ok": ldr_ok,
+                "lluvia_ok": lluvia_ok,
             },
             "actuadores": {
                 "toldo": toldo,
                 "motor_moviendo": motor_moviendo,
                 "direccion_motor": direccion_motor,
                 "progreso_toldo": max(0, min(100, progreso_toldo)),
+                "velocidad_motor": velocidad_motor,
                 "led_color": led_color,
+                "regla_activa": regla_activa,
             },
             "config": {
                 "umbral_luz": umbral_luz,
                 "umbral_temp": umbral_temp,
                 "umbral_lluvia": umbral_lluvia,
                 "umbral_humedad": umbral_humedad,
+                "duracion_recorrido": duracion_rec,
                 "perfil_auto": perfil_auto,
+                "pin_activo": pin_activo,
+                "ip_pc": ip_pc,
+            },
+            "sistema": {
+                "prealerta_tormenta": _parse_bool(sistema.get("prealerta_tormenta", False)),
+                "ip": str(sistema.get("ip", "")),
+                "mdns": str(sistema.get("mdns", "toldo.local")),
+                "ciclos_motor": int(sistema.get("ciclos_motor", 0) or 0),
+                "rssi": int(sistema.get("rssi", 0) or 0),
+                "free_heap_kb": int(sistema.get("free_heap_kb", 0) or 0),
+                "uptime_s": int(sistema.get("uptime_s", 0) or 0),
+                "reset_reason": str(sistema.get("reset_reason", "POWERON")),
+                "dht_ok": dht_ok,
+                "ldr_ok": ldr_ok,
+                "lluvia_ok": lluvia_ok,
+                "modo_ap": _parse_bool(sistema.get("modo_ap", False)),
+                "ntp_sync": _parse_bool(sistema.get("ntp_sync", False)),
+                "tcp_ok": _parse_bool(sistema.get("tcp_ok", False)),
+                "tcp_cola": int(sistema.get("tcp_cola", 0) or 0),
             },
             "fuente": {
                 "modo": fuente_snapshot["modo"],
@@ -544,15 +732,22 @@ class SimuladorToldo:
 
         try:
             if requests is not None:
-                resp = requests.get(f"{esp32_url}/api/estado", timeout=ESP32_TIMEOUT_SEG)
+                resp = requests.get(
+                    f"{esp32_url}/api/estado",
+                    headers={"Connection": "close"},
+                    timeout=ESP32_TIMEOUT_SEG,
+                )
                 resp.raise_for_status()
                 raw = resp.json()
             else:
-                with urllib.request.urlopen(
-                    f"{esp32_url}/api/estado", timeout=ESP32_TIMEOUT_SEG
-                ) as resp:
+                req = urllib.request.Request(
+                    f"{esp32_url}/api/estado",
+                    headers={"Connection": "close"},
+                )
+                with urllib.request.urlopen(req, timeout=ESP32_TIMEOUT_SEG) as resp:
                     raw = json.loads(resp.read().decode("utf-8"))
             with self.lock:
+                self._esp32_fallos_consecutivos = 0
                 self.fuente["conectado"] = True
                 self.fuente["ultimo_error"] = ""
                 fuente_snap = dict(self.fuente)
@@ -561,8 +756,12 @@ class SimuladorToldo:
                 return normalizado
         except (OSError, urllib.error.URLError, ValueError, TypeError) as exc:
             with self.lock:
-                self.fuente["conectado"] = False
-                self.fuente["ultimo_error"] = str(exc)
+                self._esp32_fallos_consecutivos += 1
+                # Tolerar 1-2 microcortes Wi-Fi sin desconectar la UI si ya tenemos estado reciente
+                marcar_offline = (self._esp32_fallos_consecutivos >= 3) or (self._ultimo_estado_remoto is None)
+                if marcar_offline:
+                    self.fuente["conectado"] = False
+                    self.fuente["ultimo_error"] = str(exc)
                 fuente_snap = dict(self.fuente)
                 base = (
                     dict(self._ultimo_estado_remoto)
@@ -572,15 +771,26 @@ class SimuladorToldo:
                 base["fuente"] = {
                     "modo": fuente_snap["modo"],
                     "esp32_url": fuente_snap["esp32_url"],
-                    "conectado": False,
+                    "conectado": not marcar_offline,
                     "auto_variacion": auto_variacion,
-                    "ultimo_error": fuente_snap["ultimo_error"],
+                    "ultimo_error": fuente_snap["ultimo_error"] if marcar_offline else "",
                 }
                 return base
 
-    def _reenviar_post_esp32(self, ruta, payload, form_mode=False):
+    def _validar_pin_simulado_locked(self, body, pin_header=""):
+        if not self.estado.get("pin_activo"):
+            return True
+        pin_body = str(body.get("pin", "")).strip() if isinstance(body, dict) else ""
+        recibido = pin_body if pin_body else str(pin_header or "").strip()
+        return recibido == self._pin_seguridad
+
+    def _reenviar_post_esp32(self, ruta, payload, form_mode=False, pin_header=""):
         with self.lock:
             esp32_url = self.fuente["esp32_url"]
+
+        headers = {"Connection": "close"}
+        if pin_header:
+            headers["X-Toldo-Pin"] = str(pin_header).strip()
 
         try:
             if requests is not None:
@@ -588,37 +798,82 @@ class SimuladorToldo:
                     resp = requests.post(
                         f"{esp32_url}{ruta}",
                         data=payload,
+                        headers=headers,
                         timeout=ESP32_TIMEOUT_SEG,
                     )
                 else:
                     resp = requests.post(
                         f"{esp32_url}{ruta}",
                         json=payload,
+                        headers=headers,
                         timeout=ESP32_TIMEOUT_SEG,
                     )
-                resp.raise_for_status()
+                status = resp.status_code
                 data = {}
                 if resp.content:
                     try:
                         data = resp.json()
                     except ValueError:
                         data = {"raw": resp.text}
+                if status in (401, 409):
+                    with self.lock:
+                        self.fuente["conectado"] = True
+                        fuente_snap = dict(self.fuente)
+                    err_msg = (
+                        data.get("error")
+                        if isinstance(data, dict) and data.get("error")
+                        else ("PIN de seguridad requerido o incorrecto" if status == 401 else "Operación rechazada por estado actual")
+                    )
+                    out = {
+                        "status": "error",
+                        "error": err_msg,
+                        "esp32": data,
+                        "fuente": fuente_snap,
+                        "_http_status": status,
+                    }
+                    if status == 401:
+                        out["pin_requerido"] = True
+                    return False, out
+                resp.raise_for_status()
             else:
                 if form_mode:
                     encoded = urllib.parse.urlencode(payload).encode("utf-8")
-                    ctype = "application/x-www-form-urlencoded"
+                    headers["Content-Type"] = "application/x-www-form-urlencoded"
                 else:
                     encoded = json.dumps(payload).encode("utf-8")
-                    ctype = "application/json"
+                    headers["Content-Type"] = "application/json"
                 req = urllib.request.Request(
                     f"{esp32_url}{ruta}",
                     data=encoded,
-                    headers={"Content-Type": ctype},
+                    headers=headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=ESP32_TIMEOUT_SEG) as resp:
-                    cuerpo = resp.read().decode("utf-8")
-                    data = json.loads(cuerpo) if cuerpo.strip() else {}
+                try:
+                    with urllib.request.urlopen(req, timeout=ESP32_TIMEOUT_SEG) as resp:
+                        cuerpo = resp.read().decode("utf-8")
+                        data = json.loads(cuerpo) if cuerpo.strip() else {}
+                except urllib.error.HTTPError as http_exc:
+                    if http_exc.code in (401, 409):
+                        raw_err = ""
+                        try:
+                            raw_err = http_exc.read().decode("utf-8")
+                            err_json = json.loads(raw_err) if raw_err.strip() else {}
+                        except (OSError, ValueError):
+                            err_json = {}
+                        with self.lock:
+                            self.fuente["conectado"] = True
+                            fuente_snap = dict(self.fuente)
+                        out = {
+                            "status": "error",
+                            "error": err_json.get("error") or ("PIN requerido o incorrecto" if http_exc.code == 401 else "Motor en movimiento"),
+                            "esp32": err_json,
+                            "fuente": fuente_snap,
+                            "_http_status": http_exc.code,
+                        }
+                        if http_exc.code == 401:
+                            out["pin_requerido"] = True
+                        return False, out
+                    raise
             with self.lock:
                 self.fuente["conectado"] = True
                 self.fuente["ultimo_error"] = ""
@@ -633,21 +888,56 @@ class SimuladorToldo:
                 "status": "error",
                 "error": f"ESP32 no responde: {exc}",
                 "fuente": fuente_snap,
+                "_http_status": 502,
             }
 
-    def actualizar_config(self, body):
+    def actualizar_config(self, body, pin_header=""):
         with self.lock:
             modo_fuente = self.fuente["modo"]
 
         if modo_fuente == "ESP32_REAL":
-            # Toldo.ino lee form-urlencoded en /api/config
-            form_payload = {
-                k: v for k, v in body.items()
-                if k in {"umbral_luz", "umbral_lluvia", "umbral_humedad", "duracion_recorrido"}
+            # Toldo.ino lee form-urlencoded en /api/config (con mapeo bidireccional de perfil y pin_activo/ip_pc)
+            claves_permitidas = {
+                "umbral_luz",
+                "umbral_lluvia",
+                "umbral_humedad",
+                "umbral_temp",
+                "duracion_recorrido",
+                "perfil_auto",
+                "pin_activo",
+                "ip_pc",
+                "accion",
+                "pin",
             }
-            return self._reenviar_post_esp32("/api/config", form_payload or body, form_mode=True)
+            form_payload = {}
+            for k, v in body.items():
+                if k not in claves_permitidas:
+                    continue
+                if k == "perfil_auto":
+                    mapped = _perfil_a_esp32(v)
+                    if mapped is None:
+                        raise ValueError(f"Perfil inválido: {v}")
+                    form_payload[k] = mapped
+                elif k == "pin_activo":
+                    form_payload[k] = "1" if _parse_bool(v) else "0"
+                else:
+                    form_payload[k] = v
+            return self._reenviar_post_esp32(
+                "/api/config",
+                form_payload or body,
+                form_mode=True,
+                pin_header=pin_header,
+            )
 
         with self.lock:
+            if not self._validar_pin_simulado_locked(body, pin_header):
+                return False, {
+                    "status": "error",
+                    "error": "PIN de seguridad requerido o incorrecto",
+                    "pin_requerido": True,
+                    "_http_status": 401,
+                }
+
             cambios = []
             if "umbral_luz" in body:
                 nuevo = max(0, min(4095, int(body["umbral_luz"])))
@@ -666,8 +956,8 @@ class SimuladorToldo:
                 if nuevo != self.estado["umbral_lluvia"]:
                     self.estado["umbral_lluvia"] = nuevo
                     cambios.append(f"umbral_lluvia={nuevo}")
-                    # Re-evaluar detección física de lluvia con la nueva sensibilidad
-                    nueva_det = self.estado["lluvia_raw"] <= nuevo
+                    # Re-evaluar detección física de lluvia con la nueva sensibilidad (< consistente con firmware)
+                    nueva_det = self.estado["lluvia_raw"] < nuevo
                     self._set_lluvia_locked(
                         nueva_det,
                         raw_explicito=self.estado["lluvia_raw"],
@@ -680,13 +970,31 @@ class SimuladorToldo:
                     self.estado["umbral_humedad"] = nuevo
                     cambios.append(f"umbral_humedad={nuevo}")
 
+            if "duracion_recorrido" in body:
+                nuevo = max(500, min(15000, int(body["duracion_recorrido"])))
+                if nuevo != self.estado.get("duracion_recorrido", 2000):
+                    self.estado["duracion_recorrido"] = nuevo
+                    cambios.append(f"duracion_recorrido={nuevo}")
+
             if "perfil_auto" in body:
-                perfil = str(body["perfil_auto"]).strip().upper()
-                if perfil not in PERFILES_VALIDOS:
-                    raise ValueError(f"Perfil inválido: {perfil}")
+                perfil = _perfil_a_desktop(body["perfil_auto"])
+                if perfil is None:
+                    raise ValueError(f"Perfil inválido: {body['perfil_auto']}")
                 if perfil != self.estado["perfil_auto"]:
                     self.estado["perfil_auto"] = perfil
                     cambios.append(f"perfil_auto={perfil}")
+
+            if "pin_activo" in body:
+                nuevo_pin = _parse_bool(body["pin_activo"])
+                if nuevo_pin != self.estado.get("pin_activo", False):
+                    self.estado["pin_activo"] = nuevo_pin
+                    cambios.append(f"pin_activo={'1' if nuevo_pin else '0'}")
+
+            if "ip_pc" in body:
+                nueva_ip = str(body["ip_pc"]).strip()
+                if nueva_ip and nueva_ip != self.estado.get("ip_pc", ""):
+                    self.estado["ip_pc"] = nueva_ip
+                    cambios.append(f"ip_pc={nueva_ip}")
 
             if cambios:
                 self._registrar_evento_locked(
@@ -701,6 +1009,89 @@ class SimuladorToldo:
             self.registrar_muestra(motivo_forzado="Ajuste de reglas automáticas")
         self._flush_eventos_csv()
         return True, resp
+
+    def calibrar_luz(self, pin_header=""):
+        with self.lock:
+            modo_fuente = self.fuente["modo"]
+
+        if modo_fuente == "ESP32_REAL":
+            return self._reenviar_post_esp32(
+                "/api/calibrar",
+                {},
+                form_mode=True,
+                pin_header=pin_header,
+            )
+
+        with self.lock:
+            if not self._validar_pin_simulado_locked({}, pin_header):
+                return False, {
+                    "status": "error",
+                    "error": "PIN de seguridad requerido o incorrecto",
+                    "pin_requerido": True,
+                    "_http_status": 401,
+                }
+            if self.estado["motor_moviendo"]:
+                return False, {
+                    "status": "error",
+                    "error": "Motor en movimiento",
+                    "_http_status": 409,
+                }
+            prom_luz = int(self.estado["luz"])
+            nuevo_umbral = max(400, min(3900, prom_luz + 250))
+            saturado = prom_luz > 3650
+            self.estado["umbral_luz"] = nuevo_umbral
+            self._registrar_evento_locked(
+                "CONFIG",
+                "Calibración de luz del salón",
+                f"Luz ambiente: {prom_luz} -> Nuevo umbral: {nuevo_umbral}",
+            )
+            self._evaluar_logica_locked()
+            estado_snap = self._construir_estado_locked()
+
+        self.registrar_muestra(motivo_forzado="Calibración de luz del salón")
+        self._flush_eventos_csv()
+        return True, {
+            "ok": True,
+            "status": "ok",
+            "luz_ambiente": prom_luz,
+            "saturado": saturado,
+            "umbral_luz": nuevo_umbral,
+            "estado": estado_snap,
+            **estado_snap,
+        }
+
+    def paro_emergencia(self):
+        with self.lock:
+            modo_fuente = self.fuente["modo"]
+
+        if modo_fuente == "ESP32_REAL":
+            return self._reenviar_post_esp32("/api/paro", {}, form_mode=True)
+
+        with self.lock:
+            self._tick_motor_locked()
+            self.estado["motor_moviendo"] = False
+            self.estado["direccion_motor"] = "DETENIDO"
+            self.estado["modo_automatico"] = False
+            self.estado["regla_activa"] = "PARO_EMERGENCIA"
+            self.estado["led_color"] = "ROJO"
+            self.estado["motivo"] = "Paro de emergencia activo: motor detenido por seguridad"
+            progreso = round(float(self.estado["progreso_toldo"]), 1)
+            self._registrar_evento_locked(
+                "CONTROL",
+                "Paro de emergencia activado",
+                f"Motor detenido inmediatamente (posición congelada en {progreso:.0f}%).",
+            )
+            estado_snap = self._construir_estado_locked()
+
+        self.registrar_muestra(motivo_forzado="Paro de emergencia activado")
+        self._flush_eventos_csv()
+        return True, {
+            "ok": True,
+            "status": "ok",
+            "estado": "PARO_EMERGENCIA",
+            "progreso_toldo": progreso,
+            "estado_completo": estado_snap,
+        }
 
     def _set_lluvia_locked(self, nueva_lluvia, raw_explicito=None, intensidad=None):
         anterior = self.estado["lluvia"]
@@ -730,7 +1121,7 @@ class SimuladorToldo:
                     "El sensor volvió a estado seco sin lluvia.",
                 )
 
-    def ejecutar_control(self, body):
+    def ejecutar_control(self, body, pin_header=""):
         with self.lock:
             modo_fuente = self.fuente["modo"]
 
@@ -743,19 +1134,35 @@ class SimuladorToldo:
                 "ABRIR": "ABRIR",
                 "CERRAR": "CERRAR",
             }
+            if acc_in == "PARO":
+                return self.paro_emergencia()
             if acc_in in mapa_toldo_ino:
                 return self._reenviar_post_esp32(
                     "/api/config",
                     {"accion": mapa_toldo_ino[acc_in]},
                     form_mode=True,
+                    pin_header=pin_header,
                 )
-            return self._reenviar_post_esp32("/api/control", body)
+            return self._reenviar_post_esp32("/api/control", body, pin_header=pin_header)
 
         accion = str(body.get("accion", "")).strip().upper()
+        if accion == "PARO":
+            return self.paro_emergencia()
+
         with self.lock:
+            if accion in {"AUTO", "EXTENDER", "RETRAER", "ABRIR", "CERRAR"}:
+                if not self._validar_pin_simulado_locked(body, pin_header):
+                    return False, {
+                        "status": "error",
+                        "error": "PIN de seguridad requerido o incorrecto",
+                        "pin_requerido": True,
+                        "_http_status": 401,
+                    }
+
             if accion == "AUTO":
-                if not self.estado["modo_automatico"]:
+                if not self.estado["modo_automatico"] or self.estado.get("regla_activa") == "PARO_EMERGENCIA":
                     self.estado["modo_automatico"] = True
+                    self.estado["regla_activa"] = "OSCURIDAD"
                     self._registrar_evento_locked(
                         "CONTROL",
                         "Cambio a modo automático",
@@ -763,7 +1170,7 @@ class SimuladorToldo:
                     )
                 self._evaluar_logica_locked()
 
-            elif accion == "EXTENDER":
+            elif accion in {"EXTENDER", "CERRAR"}:
                 if self.estado["modo_automatico"]:
                     self.estado["modo_automatico"] = False
                     self._registrar_evento_locked(
@@ -771,11 +1178,12 @@ class SimuladorToldo:
                         "Cambio a modo manual",
                         "El usuario tomó el control directo del toldo.",
                     )
+                self.estado["regla_activa"] = "MANUAL"
                 self.estado["motivo"] = "Extensión manual solicitada por el usuario"
                 self._aplicar_objetivo_toldo_locked("EXTENDIDO")
                 self._evaluar_logica_locked()
 
-            elif accion == "RETRAER":
+            elif accion in {"RETRAER", "ABRIR"}:
                 if self.estado["modo_automatico"]:
                     self.estado["modo_automatico"] = False
                     self._registrar_evento_locked(
@@ -783,6 +1191,7 @@ class SimuladorToldo:
                         "Cambio a modo manual",
                         "El usuario tomó el control directo del toldo.",
                     )
+                self.estado["regla_activa"] = "MANUAL"
                 self.estado["motivo"] = "Recogida manual solicitada por el usuario"
                 self._aplicar_objetivo_toldo_locked("EN_REPOSO")
                 self._evaluar_logica_locked()
@@ -813,7 +1222,7 @@ class SimuladorToldo:
                     )
                 elif "lluvia_raw" in body:
                     raw = max(0, min(4095, int(body["lluvia_raw"])))
-                    self._set_lluvia_locked(raw <= self.estado["umbral_lluvia"], raw_explicito=raw)
+                    self._set_lluvia_locked(raw < self.estado["umbral_lluvia"], raw_explicito=raw)
                 self._evaluar_logica_locked()
 
             elif accion == "ESCENARIO":
@@ -833,7 +1242,7 @@ class SimuladorToldo:
                 self.estado["luz"] = luz
                 self.estado["temperatura"] = temp
                 self.estado["humedad"] = hum
-                detecta_lluvia = (intensidad > 0) and (lluvia_raw <= self.estado["umbral_lluvia"])
+                detecta_lluvia = (intensidad > 0) and (lluvia_raw < self.estado["umbral_lluvia"])
                 self._set_lluvia_locked(detecta_lluvia, raw_explicito=lluvia_raw, intensidad=intensidad)
                 self._evaluar_logica_locked()
 
@@ -869,9 +1278,7 @@ class SimuladorToldo:
                     cambios.append(f"modo={nuevo_modo}")
 
             if "esp32_url" in body:
-                nueva_url = _normalizar_url(str(body["esp32_url"]))
-                if not nueva_url:
-                    raise ValueError("esp32_url no puede estar vacía")
+                nueva_url = _validar_url_lan(_normalizar_url(str(body["esp32_url"])))
                 if nueva_url != self.fuente["esp32_url"]:
                     self.fuente["esp32_url"] = nueva_url
                     cambios.append(f"esp32_url={nueva_url}")
@@ -995,11 +1402,8 @@ class SimuladorToldo:
 
             if requiere_normalizar:
                 try:
-                    with open(self.csv_path, "w", encoding="utf-8", newline="") as f:
-                        writer = csv.writer(f)
-                        writer.writerow(CSV_HEADERS)
-                        for m in filas_cargadas:
-                            writer.writerow([m[col] for col in CSV_HEADERS])
+                    filas = [[m[col] for col in CSV_HEADERS] for m in filas_cargadas]
+                    _escribir_csv_atomico(self.csv_path, CSV_HEADERS, filas)
                 except OSError:
                     pass
 
@@ -1062,16 +1466,10 @@ class SimuladorToldo:
         self.contadores["alertas_lluvia"] = lluvias
 
     def _inicializar_archivo_csv_locked(self):
-        os.makedirs(os.path.dirname(self.csv_path), exist_ok=True)
-        with open(self.csv_path, "w", encoding="utf-8", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(CSV_HEADERS)
+        _escribir_csv_atomico(self.csv_path, CSV_HEADERS, [])
 
     def _inicializar_archivo_eventos_csv_locked(self):
-        os.makedirs(os.path.dirname(self.events_csv_path), exist_ok=True)
-        with open(self.events_csv_path, "w", encoding="utf-8", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(EVENTS_CSV_HEADERS)
+        _escribir_csv_atomico(self.events_csv_path, EVENTS_CSV_HEADERS, [])
 
     def _evaluar_necesidad_registro_locked(self, candidato, ahora_dt, motivo_forzado=None):
         """Decide si una lectura merece guardarse (registro inteligente por eventos/cambios)."""
@@ -1212,11 +1610,8 @@ class SimuladorToldo:
         with self.csv_lock:
             try:
                 if compactar_csv and muestras_snap is not None:
-                    with open(self.csv_path, "w", encoding="utf-8", newline="") as f:
-                        writer = csv.writer(f)
-                        writer.writerow(CSV_HEADERS)
-                        for m in muestras_snap[-MAX_CSV_ROWS:]:
-                            writer.writerow([m[col] for col in CSV_HEADERS])
+                    filas = [[m[col] for col in CSV_HEADERS] for m in muestras_snap[-MAX_CSV_ROWS:]]
+                    _escribir_csv_atomico(self.csv_path, CSV_HEADERS, filas)
                 else:
                     necesita_header = (
                         not os.path.isfile(self.csv_path) or os.path.getsize(self.csv_path) == 0
@@ -1564,7 +1959,7 @@ class SimuladorHandler(BaseHTTPRequestHandler):
     def _enviar_cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Toldo-Pin")
 
     def _enviar_bytes(self, codigo, content_type, data, extra_headers=None):
         self.send_response(codigo)
@@ -1584,12 +1979,24 @@ class SimuladorHandler(BaseHTTPRequestHandler):
         self._enviar_bytes(codigo, "application/json; charset=utf-8", cuerpo)
 
     def _leer_json_body(self):
-        length = int(self.headers.get("Content-Length", 0) or 0)
-        if length <= 0:
+        raw_len = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError("Content-Length inválido") from exc
+        if length < 0:
+            raise ValueError("Content-Length negativo")
+        if length > MAX_CONTENT_LENGTH:
+            raise PayloadTooLargeError(f"Cuerpo excede el límite permitido ({MAX_CONTENT_LENGTH} bytes)")
+        if length == 0:
             return {}
         raw = self.rfile.read(length).decode("utf-8")
         if not raw.strip():
             return {}
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if "application/x-www-form-urlencoded" in ctype:
+            parsed = urllib.parse.parse_qs(raw, keep_blank_values=True)
+            return {k: v[-1] for k, v in parsed.items()}
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("El cuerpo JSON debe ser un objeto")
@@ -1667,8 +2074,12 @@ class SimuladorHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         ruta = urllib.parse.urlparse(self.path).path
+        pin_header = (self.headers.get("X-Toldo-Pin") or "").strip()
         try:
             body = self._leer_json_body()
+        except PayloadTooLargeError as exc:
+            self._enviar_json(413, {"status": "error", "error": str(exc)})
+            return
         except (ValueError, UnicodeDecodeError) as exc:
             self._enviar_json(400, {"status": "error", "error": f"JSON inválido: {exc}"})
             return
@@ -1676,11 +2087,21 @@ class SimuladorHandler(BaseHTTPRequestHandler):
         sim = self._sim()
         try:
             if ruta == "/api/config":
-                ok, resp = sim.actualizar_config(body)
-                self._enviar_json(200 if ok else 502, resp)
+                ok, resp = sim.actualizar_config(body, pin_header=pin_header)
+                status = resp.pop("_http_status", 200 if ok else 502) if isinstance(resp, dict) else (200 if ok else 502)
+                self._enviar_json(status, resp)
             elif ruta == "/api/control":
-                ok, resp = sim.ejecutar_control(body)
-                self._enviar_json(200 if ok else 502, resp)
+                ok, resp = sim.ejecutar_control(body, pin_header=pin_header)
+                status = resp.pop("_http_status", 200 if ok else 502) if isinstance(resp, dict) else (200 if ok else 502)
+                self._enviar_json(status, resp)
+            elif ruta == "/api/calibrar":
+                ok, resp = sim.calibrar_luz(pin_header=pin_header)
+                status = resp.pop("_http_status", 200 if ok else 502) if isinstance(resp, dict) else (200 if ok else 502)
+                self._enviar_json(status, resp)
+            elif ruta == "/api/paro":
+                ok, resp = sim.paro_emergencia()
+                status = resp.pop("_http_status", 200 if ok else 502) if isinstance(resp, dict) else (200 if ok else 502)
+                self._enviar_json(status, resp)
             elif ruta == "/api/fuente":
                 resp = sim.actualizar_fuente(body)
                 self._enviar_json(200, resp)

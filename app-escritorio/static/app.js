@@ -22,6 +22,12 @@ let tablaEventosDirty = true;
 let tablaMuestrasDirty = true;
 let elStatusPct = null;
 let elStageFill = null;
+let modoProyector = false;
+let pinEnSesion = sessionStorage.getItem("toldo_pin") || "";
+let pinModalResolver = null;
+let controlInFlight = false;
+let paroInFlight = false;
+const ultimoEditInputMs = {};
 
 const TRADUCCIONES = {
   EXTENDIDO: "Extendido",
@@ -104,6 +110,7 @@ function actualizarUI(data) {
   const actuadores = data.actuadores || {};
   const config = data.config || {};
   const fuente = data.fuente || {};
+  const sys = data.sistema || {};
 
   // Siempre actualizar el indicador de conexión en la barra superior
   const esSimulador = !fuente.modo || fuente.modo === "SIMULADOR";
@@ -120,7 +127,8 @@ function actualizarUI(data) {
   const luz = sensores.luz ?? 0;
   const temp = Number(sensores.temperatura ?? 0);
   const hum = Number(sensores.humedad ?? 45.0);
-  const lluvia = !!sensores.lluvia;
+  const dhtOk = sensores.dht_ok !== undefined ? Boolean(sensores.dht_ok) : (sys.dht_ok !== undefined ? Boolean(sys.dht_ok) : true);
+  const lluvia = sensores.lluvia_confirmada !== undefined ? Boolean(sensores.lluvia_confirmada) : Boolean(sensores.lluvia);
   const intensidadLluvia = typeof sensores.intensidad_lluvia === "number"
     ? sensores.intensidad_lluvia
     : (lluvia ? 3 : 0);
@@ -133,6 +141,17 @@ function actualizarUI(data) {
   const progreso = typeof actuadores.progreso_toldo === "number"
     ? Math.max(0, Math.min(100, actuadores.progreso_toldo))
     : (extendido ? 100 : 0);
+  const reglaActiva = String(actuadores.regla_activa || "").toUpperCase();
+  const esParo = reglaActiva === "PARO_EMERGENCIA";
+
+  // Única fuente de verdad del foco LED: led_color (VERDE | AMBAR | AZUL | ROJO)
+  let ledColor = String(actuadores.led_color || "").trim().toUpperCase();
+  if (ledColor !== "AZUL" && ledColor !== "AMBAR" && ledColor !== "VERDE" && ledColor !== "ROJO") {
+    if (data.nodo === "PROTECCION_LLUVIA") ledColor = "AZUL";
+    else if (data.nodo === "CONFORT_SOLAR") ledColor = "AMBAR";
+    else if (esParo) ledColor = "ROJO";
+    else ledColor = "VERDE";
+  }
 
   // 1. Alimentar escena Canvas 60fps (incluso si está pausada, guarda estado objetivo para al volver)
   if (escenaToldo) {
@@ -143,12 +162,16 @@ function actualizarUI(data) {
       temperatura: temp,
       umbralLuz: uLuz,
       umbralTemp: uTemp,
+      humedad: hum,
+      umbralHum: uHum,
       lluvia,
       intensidadLluvia,
       motorMoviendo: moviendo,
       direccionMotor: actuadores.direccion_motor || "DETENIDO",
-      velocidadMotor: Number(actuadores.velocidad_motor || 50.0),
+      velocidadMotor: Number(actuadores.velocidad_motor ?? (moviendo ? 50.0 : 0.0)),
       nodo: data.nodo || "SISTEMA_ESTABLE",
+      ledColor,
+      projectorMode: modoProyector,
     });
   }
 
@@ -169,13 +192,15 @@ function actualizarUI(data) {
     r.checked = r.value === (fuente.modo || "SIMULADOR");
   });
 
-  // 3. Franja de estado bajo el patio (Rojo=calor/sol, Azul=lluvia/humedad, Verde=normal)
-  const dotColor = data.nodo === "PROTECCION_LLUVIA"
-    ? "#24578a"
-    : (data.nodo === "CONFORT_SOLAR" ? "#b43a2f" : "#246b47");
+  // 3. Franja de estado bajo el patio — usa led_color como única verdad (VERDE | AMBAR | AZUL | ROJO)
+  const dotColor = ledColor === "AZUL"
+    ? "#2563eb"
+    : (ledColor === "AMBAR" ? "#d97706" : (ledColor === "VERDE" ? "#1f7a4c" : "#c53030"));
 
   let headline = "";
-  if (moviendo) {
+  if (esParo) {
+    headline = "Paro de emergencia: motor detenido";
+  } else if (moviendo) {
     headline = actuadores.direccion_motor === "EXTENDIENDO"
       ? "Extendiendo el toldo..."
       : "Recogiendo el toldo...";
@@ -192,8 +217,9 @@ function actualizarUI(data) {
   getEl("status-dot").style.background = dotColor;
 
   const badgeModo = getEl("status-mode-badge");
-  badgeModo.textContent = data.modo_automatico ? "Automático" : "Manual";
-  badgeModo.classList.toggle("manual", !data.modo_automatico);
+  badgeModo.textContent = esParo ? "Paro" : (data.modo_automatico ? "Automático" : "Manual");
+  badgeModo.classList.toggle("manual", !data.modo_automatico && !esParo);
+  badgeModo.classList.toggle("estop", esParo);
 
   // Cuando el motor está detenido, garantizar valor final exacto; en movimiento lo lleva escenaToldo a 60 FPS 1:1
   if (!moviendo || !escenaToldo) {
@@ -202,10 +228,12 @@ function actualizarUI(data) {
 
   // 4. Botones de control y aviso de modo manual en reglas
   const esAuto = !!data.modo_automatico;
-  const extActivo = !esAuto && (extendido || actuadores.direccion_motor === "EXTENDIENDO");
+  const extActivo = !esAuto && !esParo && (extendido || actuadores.direccion_motor === "EXTENDIENDO");
   getEl("btn-extender").classList.toggle("is-active", extActivo);
-  getEl("btn-retraer").classList.toggle("is-active", !esAuto && !extActivo);
+  getEl("btn-retraer").classList.toggle("is-active", !esAuto && !esParo && !extActivo);
   getEl("btn-auto").classList.toggle("is-active", esAuto);
+  const btnParo = getEl("btn-paro");
+  if (btnParo) btnParo.classList.toggle("is-active", esParo);
 
   const manualNotice = getEl("manual-rules-notice");
   if (manualNotice) manualNotice.classList.toggle("hidden", esAuto);
@@ -217,18 +245,34 @@ function actualizarUI(data) {
   if (btnLlovizna) btnLlovizna.classList.toggle("active", intensidadLluvia === 2);
   if (btnLluviaFuerte) btnLluviaFuerte.classList.toggle("active", intensidadLluvia === 3);
 
-  // 5. Panel Clima actual (con barra térmica a color)
-  getEl("val-temp").textContent = `${temp.toFixed(1)} °C`;
-  getEl("bar-temp").style.width = `${Math.min(100, Math.max(0, (temp / 50) * 100))}%`;
+  // 5. Panel Clima actual (con barra térmica a color, resalte de umbral y DHT offline)
+  const meterTemp = getEl("meter-temp");
+  const meterLuz = getEl("meter-luz");
+  const meterHum = getEl("meter-hum");
+
+  getEl("val-temp").textContent = dhtOk ? `${temp.toFixed(1)} °C` : "DHT sin señal";
+  getEl("bar-temp").style.width = dhtOk ? `${Math.min(100, Math.max(0, (temp / 50) * 100))}%` : "0%";
   getEl("mark-temp").style.left = `${Math.min(100, Math.max(0, (uTemp / 50) * 100))}%`;
+  if (meterTemp) {
+    meterTemp.classList.toggle("is-offline", !dhtOk);
+    meterTemp.classList.toggle("is-exceeded", dhtOk && temp >= uTemp);
+  }
 
   getEl("val-luz").textContent = `${luz} / 4095`;
   getEl("bar-luz").style.width = `${Math.min(100, Math.max(0, (luz / 4095) * 100))}%`;
   getEl("mark-luz").style.left = `${Math.min(100, Math.max(0, (uLuz / 4095) * 100))}%`;
+  if (meterLuz) meterLuz.classList.toggle("is-exceeded", luz >= uLuz);
 
-  getEl("val-hum").textContent = `${hum.toFixed(0)}%`;
-  getEl("bar-hum").style.width = `${Math.min(100, Math.max(0, hum))}%`;
+  getEl("val-hum").textContent = dhtOk ? `${hum.toFixed(0)}%` : "DHT sin señal";
+  getEl("bar-hum").style.width = dhtOk ? `${Math.min(100, Math.max(0, hum))}%` : "0%";
   getEl("mark-hum").style.left = `${Math.min(100, Math.max(0, uHum))}%`;
+  if (meterHum) {
+    meterHum.classList.toggle("is-offline", !dhtOk);
+    meterHum.classList.toggle("is-exceeded", dhtOk && hum >= uHum);
+  }
+
+  const elStorm = getEl("storm-prealert");
+  if (elStorm) elStorm.classList.toggle("hidden", !sys.prealerta_tormenta);
 
   const elLluvia = getEl("val-lluvia");
   if (intensidadLluvia === 1) {
@@ -245,20 +289,20 @@ function actualizarUI(data) {
 
   const ledDot = getEl("led-dot");
   const valLed = getEl("val-led");
-  if (data.nodo === "PROTECCION_LLUVIA") {
-    ledDot.style.background = "#2563eb";
+  ledDot.style.background = dotColor;
+  if (ledColor === "AZUL") {
     valLed.textContent = "Azul (lluvia o humedad)";
-  } else if (data.nodo === "CONFORT_SOLAR") {
-    ledDot.style.background = "#c53030";
-    valLed.textContent = "Rojo (calor o sol)";
+  } else if (ledColor === "AMBAR") {
+    valLed.textContent = "Ámbar (confort térmico)";
+  } else if (ledColor === "ROJO") {
+    valLed.textContent = esParo ? "Rojo (paro de emergencia)" : "Rojo (toldo extendido / manual)";
   } else {
-    ledDot.style.background = "#1f7a4c";
-    valLed.textContent = "Verde (normal)";
+    valLed.textContent = "Verde (normal / recogido)";
   }
 
   getEl("val-motor-estado").textContent = moviendo
     ? (actuadores.direccion_motor === "EXTENDIENDO" ? "Extendiendo" : "Recogiendo")
-    : "Detenido";
+    : (esParo ? "Paro de emergencia" : "Detenido");
 
   // 6. Perfil automático
   const perfil = data.perfil_auto || config.perfil_auto || "PROTECCION_TOTAL";
@@ -285,13 +329,24 @@ function actualizarUI(data) {
     }
   }
 
-  // 8. Inputs de umbrales en primera carga
-  if (primeraCarga && data.config) {
-    getEl("in-temp").value = uTemp;
-    getEl("in-luz").value = uLuz;
-    getEl("in-hum").value = uHum;
-    getEl("in-lluvia").value = uLluvia;
-    if (fuente.esp32_url) getEl("in-esp32-url").value = fuente.esp32_url;
+  // 8. Inputs de umbrales (espejado en vivo con protección de foco y gracia de 2 s)
+  if (data.config) {
+    const ahoraMs = Date.now();
+    const campos = [
+      ["in-temp", uTemp],
+      ["in-luz", uLuz],
+      ["in-hum", uHum],
+      ["in-lluvia", uLluvia],
+    ];
+    for (const [id, val] of campos) {
+      const el = getEl(id);
+      if (!el) continue;
+      const editReciente = (ahoraMs - (ultimoEditInputMs[id] || 0)) < 2000;
+      if (primeraCarga || (document.activeElement !== el && !editReciente)) {
+        el.value = val;
+      }
+    }
+    if (primeraCarga && fuente.esp32_url) getEl("in-esp32-url").value = fuente.esp32_url;
     primeraCarga = false;
   }
 }
@@ -302,39 +357,113 @@ function programarSiguientePoll(ms) {
   pollTimerId = setTimeout(consultarEstado, ms);
 }
 
+let pollInFlight = false;
+let pollFallos = 0;
+
 async function consultarEstado() {
+  if (pollInFlight) return;
+  pollInFlight = true;
   const seq = ++estadoSeq;
-  let proximoMs = tabActiva === "reportes" ? 2500 : 850;
+  let proximoMs = tabActiva === "reportes" ? 2500 : 450;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 3000);
   try {
-    const res = await fetch("/api/estado", { cache: "no-store" });
+    const res = await fetch("/api/estado", { cache: "no-store", signal: controller.signal });
     if (!res.ok) throw new Error();
     const data = await res.json();
+    pollFallos = 0;
     if (seq === estadoSeq) {
       actualizarUI(data);
     }
-    if (tabActiva === "panel" && data?.actuadores?.motor_moviendo) {
-      proximoMs = 100;
+    if (tabActiva === "panel") {
+      if (data?.actuadores?.motor_moviendo) {
+        proximoMs = 120;
+      } else if (data?.fuente?.modo === "ESP32_REAL") {
+        proximoMs = 350;
+      } else {
+        proximoMs = 750;
+      }
     }
   } catch {
-    const connInd = getEl("conn-indicator");
-    if (connInd) connInd.classList.add("offline");
-    const connText = getEl("conn-text");
-    if (connText) connText.textContent = "Sin conexión";
-    proximoMs = 1800;
+    pollFallos++;
+    if (pollFallos >= 3) {
+      const connInd = getEl("conn-indicator");
+      if (connInd) connInd.classList.add("offline");
+      const connText = getEl("conn-text");
+      if (connText) connText.textContent = "Sin conexión";
+      proximoMs = 1500;
+    } else {
+      proximoMs = 500;
+    }
   } finally {
+    clearTimeout(timeoutId);
+    pollInFlight = false;
     programarSiguientePoll(proximoMs);
   }
 }
 
-async function enviarControl(accion, extra = {}) {
-  try {
-    const res = await fetch("/api/control", {
+function cerrarPinModal(valor = null) {
+  const modal = getEl("pin-modal");
+  if (modal) modal.classList.add("hidden");
+  const resolver = pinModalResolver;
+  pinModalResolver = null;
+  if (resolver) resolver(valor);
+}
+
+function solicitarPinModal(mensajeError = "") {
+  const modal = getEl("pin-modal");
+  const input = getEl("pin-modal-input");
+  const errEl = getEl("pin-modal-err");
+  if (!modal || !input) return Promise.resolve(null);
+  if (pinModalResolver) cerrarPinModal(null);
+  input.value = "";
+  if (errEl) {
+    errEl.textContent = mensajeError || "";
+    errEl.classList.toggle("hidden", !mensajeError);
+  }
+  modal.classList.remove("hidden");
+  setTimeout(() => input.focus(), 20);
+  return new Promise((resolve) => { pinModalResolver = resolve; });
+}
+
+async function postJsonConPin(url, payloadObj) {
+  const enviar = async (pinActual) => {
+    const headers = { "Content-Type": "application/json" };
+    if (pinActual) headers["X-Toldo-Pin"] = pinActual;
+    return fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ accion, ...extra }),
+      headers,
+      body: JSON.stringify(payloadObj),
     });
-    if (!res.ok) throw new Error();
-    const payload = await res.json();
+  };
+  let res = await enviar(pinEnSesion);
+  if (res.status === 401) {
+    const ingresado = await solicitarPinModal(pinEnSesion ? "PIN rechazado. Ingresa el PIN vigente:" : "");
+    if (!ingresado) {
+      showToast("Operación cancelada (PIN requerido)", true);
+      return null;
+    }
+    pinEnSesion = ingresado.trim();
+    sessionStorage.setItem("toldo_pin", pinEnSesion);
+    res = await enviar(pinEnSesion);
+    if (res.status === 401) {
+      pinEnSesion = "";
+      sessionStorage.removeItem("toldo_pin");
+      showToast("PIN incorrecto: acceso denegado", true);
+      return null;
+    }
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function enviarControl(accion, extra = {}) {
+  const esOrdenDirecta = accion === "EXTENDER" || accion === "RETRAER" || accion === "AUTO";
+  if (esOrdenDirecta && controlInFlight) return;
+  if (esOrdenDirecta) controlInFlight = true;
+  try {
+    const payload = await postJsonConPin("/api/control", { accion, ...extra });
+    if (!payload) return;
     if (payload && payload.estado) {
       estadoSeq++;
       actualizarUI(payload.estado);
@@ -348,18 +477,41 @@ async function enviarControl(accion, extra = {}) {
     else if (accion === "AUTO") showToast("Modo automático activado");
   } catch {
     showToast("No se pudo enviar la orden", true);
+  } finally {
+    if (esOrdenDirecta) controlInFlight = false;
+  }
+}
+
+async function paroEmergencia() {
+  if (paroInFlight) return;
+  paroInFlight = true;
+  const btn = getEl("btn-paro");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch("/api/paro", { method: "POST" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const payload = await res.json();
+    if (payload && payload.estado_completo) {
+      estadoSeq++;
+      actualizarUI(payload.estado_completo);
+    } else {
+      await consultarEstado();
+    }
+    if (tabActiva === "reportes") cargarReportes(false);
+    const progTxt = typeof payload?.progreso_toldo === "number" ? `${Math.round(payload.progreso_toldo)}%` : "";
+    showToast(progTxt ? `Paro de emergencia ejecutado (${progTxt})` : "Paro de emergencia ejecutado");
+  } catch {
+    showToast("No se pudo ejecutar el paro de emergencia", true);
+  } finally {
+    paroInFlight = false;
+    if (btn) btn.disabled = false;
   }
 }
 
 async function cambiarPerfil(perfil) {
   try {
-    const res = await fetch("/api/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ perfil_auto: perfil }),
-    });
-    if (!res.ok) throw new Error();
-    const payload = await res.json();
+    const payload = await postJsonConPin("/api/config", { perfil_auto: perfil });
+    if (!payload) return;
     if (payload && payload.estado) {
       estadoSeq++;
       actualizarUI(payload.estado);
@@ -401,18 +553,13 @@ async function guardarConfig() {
   }
 
   try {
-    const res = await fetch("/api/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        umbral_temp: temp,
-        umbral_luz: luz,
-        umbral_humedad: hum,
-        umbral_lluvia: lluvia,
-      }),
+    const payload = await postJsonConPin("/api/config", {
+      umbral_temp: temp,
+      umbral_luz: luz,
+      umbral_humedad: hum,
+      umbral_lluvia: lluvia,
     });
-    if (!res.ok) throw new Error();
-    const payload = await res.json();
+    if (!payload) return;
     if (payload && payload.estado) {
       estadoSeq++;
       actualizarUI(payload.estado);
@@ -646,9 +793,9 @@ function renderizarReporteImpresion(data) {
         meaning: "Sin lluvia ni calor excesivo; la ropa puede secarse al aire libre.",
       },
       {
-        dot: "pr-dot-red",
-        barColor: "#b43a2f",
-        label: "Sol o calor fuerte (foco rojo)",
+        dot: "pr-dot-amber",
+        barColor: "#d97706",
+        label: "Sol o calor fuerte (foco ámbar)",
         pct: Number(distPct.CONFORT_SOLAR || 0),
         meaning: "La temperatura o la luz solar superaron el límite configurado.",
       },
@@ -834,12 +981,13 @@ function dibujarGraficaSeries(muestras) {
   const isDark = document.documentElement.getAttribute("data-theme") === "dark";
   const gridColor = isDark ? "rgba(255,255,255,0.08)" : "rgba(29,28,25,0.08)";
   const textColor = isDark ? "#8f8d85" : "#757067";
+  const axisFont = modoProyector ? "600 13px 'Segoe UI', sans-serif" : "600 11px 'Segoe UI', sans-serif";
 
   ctx.clearRect(0, 0, w, h);
 
   if (!muestras || muestras.length < 2) {
     ctx.fillStyle = textColor;
-    ctx.font = "600 13px 'Segoe UI', sans-serif";
+    ctx.font = modoProyector ? "600 14px 'Segoe UI', sans-serif" : "600 13px 'Segoe UI', sans-serif";
     ctx.textAlign = "center";
     ctx.fillText("Se graficará en cuanto haya al menos 2 registros relevantes.", w / 2, h / 2);
     chartHoverPoints = [];
@@ -857,7 +1005,7 @@ function dibujarGraficaSeries(muestras) {
 
   ctx.strokeStyle = gridColor;
   ctx.lineWidth = 1;
-  ctx.font = "600 11px 'Segoe UI', sans-serif";
+  ctx.font = axisFont;
   for (let i = 0; i <= 4; i++) {
     const y = pad.top + (plotH / 4) * i;
     ctx.beginPath();
@@ -869,10 +1017,22 @@ function dibujarGraficaSeries(muestras) {
     ctx.textAlign = "right";
     ctx.fillText(`${Math.round(maxTemp - (maxTemp / 4) * i)}°`, pad.left - 7, y + 4);
 
-    ctx.fillStyle = isDark ? "#5e9bd6" : "#24578a";
+    ctx.fillStyle = isDark ? "#f59e0b" : "#d97706";
     ctx.textAlign = "left";
     ctx.fillText(`${Math.round(maxLuz - (maxLuz / 4) * i)}`, w - pad.right + 7, y + 4);
   }
+
+  // Mini-escala discreta de Humedad (0%, 50%, 100%) en verde
+  ctx.save();
+  ctx.font = modoProyector ? "600 12px 'Segoe UI', sans-serif" : "600 10px 'Segoe UI', sans-serif";
+  ctx.fillStyle = isDark ? "rgba(77, 166, 117, 0.85)" : "rgba(36, 107, 71, 0.82)";
+  ctx.textAlign = "left";
+  [100, 50, 0].forEach((hv) => {
+    const yh = yHum(hv);
+    const yOff = hv === 100 ? 10 : (hv === 0 ? -3 : 3);
+    ctx.fillText(`${hv}%`, pad.left + 4, yh + yOff);
+  });
+  ctx.restore();
 
   const stepW = plotW / (pts.length - 1);
 
@@ -886,8 +1046,8 @@ function dibujarGraficaSeries(muestras) {
     }
   });
 
-  // Franja superior de toldo extendido (causa -> efecto visible)
-  ctx.fillStyle = isDark ? "#d69b42" : "#9e5f14";
+  // Franja superior de toldo extendido (morado coherente con leyenda)
+  ctx.fillStyle = isDark ? "#8b5cf6" : "#6d28d9";
   pts.forEach((m, i) => {
     if (m.toldo === "EXTENDIDO") {
       const startX = Math.max(pad.left, xAt(i) - stepW / 2);
@@ -909,8 +1069,8 @@ function dibujarGraficaSeries(muestras) {
   ctx.stroke();
   ctx.restore();
 
-  // Línea de luz
-  ctx.strokeStyle = isDark ? "#5e9bd6" : "#24578a";
+  // Línea de luz (ámbar coherente con leyenda)
+  ctx.strokeStyle = isDark ? "#f59e0b" : "#d97706";
   ctx.lineWidth = 2;
   ctx.beginPath();
   pts.forEach((m, i) => {
@@ -937,6 +1097,7 @@ function dibujarGraficaSeries(muestras) {
     ctx.fill();
   });
 
+  ctx.font = axisFont;
   ctx.fillStyle = textColor;
   ctx.textAlign = "center";
   [0, Math.floor(pts.length / 2), pts.length - 1].forEach((idx) => {
@@ -965,6 +1126,18 @@ async function reiniciarReportes() {
   }
 }
 
+function alternarModoProyector() {
+  modoProyector = !modoProyector;
+  document.body.classList.toggle("mode-projector", modoProyector);
+  const btn = getEl("btn-projector");
+  if (btn) btn.classList.toggle("is-on", modoProyector);
+  if (escenaToldo) escenaToldo.setEstado({ projectorMode: modoProyector });
+  if (tabActiva === "reportes" && reportesActuales) {
+    dibujarGraficaSeries(reportesActuales.muestras || []);
+  }
+  showToast(modoProyector ? "Modo proyector activado (alta legibilidad)" : "Modo normal restaurado");
+}
+
 // ---------------- EVENTOS ----------------
 function bindEvents() {
   getEl("btn-theme").addEventListener("click", () => {
@@ -975,6 +1148,46 @@ function bindEvents() {
     if (tabActiva === "reportes" && reportesActuales) {
       dibujarGraficaSeries(reportesActuales.muestras || []);
     }
+  });
+
+  const btnProj = getEl("btn-projector");
+  if (btnProj) btnProj.addEventListener("click", alternarModoProyector);
+
+  // Micro-modal PIN
+  const pinModal = getEl("pin-modal");
+  const pinInput = getEl("pin-modal-input");
+  const btnPinOk = getEl("btn-pin-confirm");
+  const btnPinCancel = getEl("btn-pin-cancel");
+  if (btnPinOk) btnPinOk.addEventListener("click", () => cerrarPinModal(pinInput ? pinInput.value.trim() : ""));
+  if (btnPinCancel) btnPinCancel.addEventListener("click", () => cerrarPinModal(null));
+  if (pinModal) {
+    pinModal.addEventListener("click", (e) => {
+      if (e.target === pinModal) cerrarPinModal(null);
+    });
+  }
+  if (pinInput) {
+    pinInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); cerrarPinModal(pinInput.value.trim()); }
+      else if (e.key === "Escape") { e.preventDefault(); cerrarPinModal(null); }
+    });
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (pinModalResolver) {
+      if (e.key === "Escape") cerrarPinModal(null);
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "p" || e.key === "P") alternarModoProyector();
+  });
+
+  ["in-temp", "in-luz", "in-hum", "in-lluvia"].forEach((id) => {
+    const el = getEl(id);
+    if (!el) return;
+    el.addEventListener("input", () => { ultimoEditInputMs[id] = Date.now(); });
+    el.addEventListener("change", () => { ultimoEditInputMs[id] = Date.now(); });
   });
 
   document.querySelectorAll(".nav-tab").forEach((tab) => {
@@ -1013,6 +1226,8 @@ function bindEvents() {
   getEl("btn-extender").addEventListener("click", () => enviarControl("EXTENDER"));
   getEl("btn-retraer").addEventListener("click", () => enviarControl("RETRAER"));
   getEl("btn-auto").addEventListener("click", () => enviarControl("AUTO"));
+  const btnParo = getEl("btn-paro");
+  if (btnParo) btnParo.addEventListener("click", paroEmergencia);
 
   // Presets del simulador (incluyendo 1 gota, llovizna y lluvia fuerte)
   getEl("btn-esc-estable").addEventListener("click", () => enviarControl("ESCENARIO", { escenario: "ESTABLE" }));
@@ -1055,6 +1270,7 @@ function bindEvents() {
   document.querySelectorAll(".preset-link[data-lluvia]").forEach((btn) => {
     btn.addEventListener("click", () => {
       getEl("in-lluvia").value = btn.dataset.lluvia;
+      ultimoEditInputMs["in-lluvia"] = Date.now();
       showToast(`Sensibilidad ajustada a ${btn.dataset.lluvia}. Pulsa Guardar ajustes para aplicar.`);
     });
   });
@@ -1137,20 +1353,20 @@ function bindEvents() {
     if (reportesActuales) renderizarReporteImpresion(reportesActuales);
   });
 
-  // Tooltip de gráfica
+  // Tooltip de gráfica (mouse + táctil + clamp < 400px)
   const chartCanvas = getEl("chart-timeseries");
   const tooltip = getEl("chart-tooltip");
-  chartCanvas.addEventListener("mousemove", (e) => {
+  const mostrarTooltipEnX = (clientX) => {
     if (!chartHoverPoints.length) return;
     const rect = chartCanvas.getBoundingClientRect();
-    const mx = e.clientX - rect.left;
+    const mx = clientX - rect.left;
     let closest = chartHoverPoints[0];
     let minD = Math.abs(mx - closest.x);
     for (const p of chartHoverPoints) {
       const d = Math.abs(mx - p.x);
       if (d < minD) { minD = d; closest = p; }
     }
-    if (minD > 28) {
+    if (minD > 32) {
       tooltip.classList.add("hidden");
       return;
     }
@@ -1161,10 +1377,22 @@ function bindEvents() {
       Temp: ${Number(m.temperatura).toFixed(1)} °C · Humedad: ${Number(m.humedad ?? 45).toFixed(0)}% · Luz: ${m.luz}<br>
       ${m.lluvia ? "Lloviendo" : "Sin lluvia"} · Toldo: ${escapeHtml(traducir(m.toldo))}
     `;
-    tooltip.style.left = `${Math.min(rect.width - 220, Math.max(8, closest.x + 10))}px`;
-    tooltip.style.top = `${Math.max(8, closest.y - 54)}px`;
     tooltip.classList.remove("hidden");
-  });
+    const tipW = tooltip.offsetWidth || 200;
+    const tipH = tooltip.offsetHeight || 64;
+    const maxLeft = Math.max(4, rect.width - tipW - 4);
+    const idealLeft = closest.x + 10 > maxLeft ? closest.x - tipW - 10 : closest.x + 10;
+    tooltip.style.left = `${Math.max(4, Math.min(maxLeft, idealLeft))}px`;
+    tooltip.style.top = `${Math.max(4, Math.min(rect.height - tipH - 4, closest.y - tipH - 6))}px`;
+  };
+  chartCanvas.addEventListener("mousemove", (e) => mostrarTooltipEnX(e.clientX));
+  chartCanvas.addEventListener("click", (e) => mostrarTooltipEnX(e.clientX));
+  chartCanvas.addEventListener("touchstart", (e) => {
+    if (e.touches && e.touches[0]) mostrarTooltipEnX(e.touches[0].clientX);
+  }, { passive: true });
+  chartCanvas.addEventListener("touchmove", (e) => {
+    if (e.touches && e.touches[0]) mostrarTooltipEnX(e.touches[0].clientX);
+  }, { passive: true });
   chartCanvas.addEventListener("mouseleave", () => tooltip.classList.add("hidden"));
 
   window.addEventListener("resize", () => {

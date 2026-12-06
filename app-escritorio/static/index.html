@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Control de Toldo Inteligente</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231f4e79'/%3E%3Cpath d='M5 12h22l-2 7H7z' fill='%23ffffff'/%3E%3Cpath d='M8 23h16' stroke='%2393c5fd' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v=8">
 </head>
 <body>
   <!-- Barra superior sobria -->
@@ -25,6 +25,7 @@
           <span id="conn-text">Simulador conectado</span>
         </span>
         <button type="button" class="topbar-link" id="btn-source-toggle">Dispositivo</button>
+        <button type="button" class="topbar-link" id="btn-projector" title="Aumentar contraste y tamaño para proyector (tecla P)">Proyector</button>
         <button type="button" class="topbar-link" id="btn-theme"><span id="theme-label">Modo oscuro</span></button>
       </div>
     </div>
@@ -85,6 +86,7 @@
             <button type="button" class="btn btn-default" id="btn-extender">Extender toldo</button>
             <button type="button" class="btn btn-default" id="btn-retraer">Recoger toldo</button>
             <button type="button" class="btn btn-auto" id="btn-auto">Modo automático</button>
+            <button type="button" class="btn btn-estop" id="btn-paro" title="Paro de emergencia inmediato del motor">Paro</button>
           </div>
         </section>
 
@@ -98,7 +100,7 @@
             </div>
 
             <div class="meters-list">
-              <div class="meter-block">
+              <div class="meter-block meter-temp" id="meter-temp">
                 <div class="meter-row">
                   <span>Temperatura</span>
                   <strong id="val-temp">-- °C</strong>
@@ -109,7 +111,7 @@
                 </div>
               </div>
 
-              <div class="meter-block">
+              <div class="meter-block meter-luz" id="meter-luz">
                 <div class="meter-row">
                   <span>Luz solar</span>
                   <strong id="val-luz">-- / 4095</strong>
@@ -120,7 +122,7 @@
                 </div>
               </div>
 
-              <div class="meter-block">
+              <div class="meter-block meter-hum" id="meter-hum">
                 <div class="meter-row">
                   <span>Humedad</span>
                   <strong id="val-hum">--%</strong>
@@ -130,6 +132,10 @@
                   <div class="meter-limit" id="mark-hum" title="Límite configurado"></div>
                 </div>
               </div>
+            </div>
+
+            <div class="storm-prealert hidden" id="storm-prealert">
+              Pre-alerta predictiva: subida brusca de humedad y caída de luz (posible lluvia inminente).
             </div>
 
             <div class="hardware-line">
@@ -474,7 +480,7 @@
                 <td>Sin lluvia ni calor extremo; la ropa puede secarse al aire libre.</td>
               </tr>
               <tr>
-                <td><span class="pr-dot pr-dot-red"></span>Sol o calor fuerte (foco rojo)</td>
+                <td><span class="pr-dot pr-dot-amber"></span>Sol o calor fuerte (foco ámbar)</td>
                 <td><strong>0%</strong></td>
                 <td>Se superó el límite de sol o temperatura configurado.</td>
               </tr>
@@ -520,9 +526,22 @@
     </section>
   </main>
 
+  <div class="modal-backdrop hidden no-print" id="pin-modal" role="dialog" aria-modal="true" aria-labelledby="pin-modal-title">
+    <div class="modal-card">
+      <h3 class="modal-title" id="pin-modal-title">Autorización con PIN</h3>
+      <p class="modal-sub" id="pin-modal-sub">Ingresa el PIN de seguridad para autorizar cambios.</p>
+      <input type="password" class="modal-input" id="pin-modal-input" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="PIN">
+      <div class="modal-err hidden" id="pin-modal-err"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-default btn-sm" id="btn-pin-cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-pin-confirm">Confirmar</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-container no-print" id="toast-container"></div>
 
-  <script src="/static/escena_toldo.js"></script>
-  <script src="/static/app.js"></script>
+  <script src="/static/escena_toldo.js?v=8"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>
