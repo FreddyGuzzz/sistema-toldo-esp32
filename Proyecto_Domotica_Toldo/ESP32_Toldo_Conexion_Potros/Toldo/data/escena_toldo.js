@@ -1,10 +1,11 @@
 /**
  * EscenaToldo - Animación arquitectónica HD optimizada en HTML5 Canvas (60 FPS)
- * - Capas estáticas pre-renderizadas (offscreen cache) -> ~85% menos carga CPU/GPU
+ * - Renderizado directo sobre ctx (sin cachés de textura para máxima estabilidad GPU)
  * - Pausa automática en pestaña Reportes o ventana oculta (0% consumo en segundo plano)
  * - Sincronización exacta 1:1 con porcentaje y barra vía callback onProgressVisual
  * - Mecanismo corredizo por riel, cadena de eslabones y piñones (estilo portón)
  * - Física realista por prenda: impacto de gotas, mojado progresivo y secado gradual en 10 s
+ * - LED RGB de pared de 4 estados unívocos: VERDE, AMBAR, AZUL, ROJO
  */
 (function (global) {
   "use strict";
@@ -151,6 +152,10 @@
         direccionMotor: "DETENIDO",
         velocidadMotor: 50.0,
         nodo: "SISTEMA_ESTABLE",
+        ledColor: null,
+        humedad: 45,
+        umbralHum: 60,
+        projectorMode: false,
       };
 
       this.sync = {
@@ -332,6 +337,19 @@
       }
       if (s.nodo !== undefined) {
         this.target.nodo = String(s.nodo || "SISTEMA_ESTABLE");
+      }
+      if (s.ledColor !== undefined) {
+        const col = String(s.ledColor || "").trim().toUpperCase();
+        this.target.ledColor = (col === "AZUL" || col === "VERDE" || col === "ROJO" || col === "AMBAR") ? col : null;
+      }
+      if (typeof s.humedad === "number" && Number.isFinite(s.humedad)) {
+        this.target.humedad = clamp(s.humedad, 0, 100);
+      }
+      if (typeof s.umbralHum === "number" && Number.isFinite(s.umbralHum)) {
+        this.target.umbralHum = clamp(s.umbralHum, 10, 100);
+      }
+      if (s.projectorMode !== undefined) {
+        this.target.projectorMode = Boolean(s.projectorMode);
       }
 
       // Actualizar ancla de sincronización exacta con el servidor/ESP32
@@ -737,6 +755,10 @@
       const rain = this.state.rainIntensity;
       const heat = this.state.sunHeatIntensity;
 
+      const nightTop = [18, 28, 48];
+      const nightMid = [34, 48, 76];
+      const nightBot = [64, 76, 102];
+
       const lowTop = [74, 94, 122];
       const lowMid = [128, 146, 170];
       const lowBot = [208, 192, 184];
@@ -753,8 +775,13 @@
       let mid;
       let bot;
 
-      if (luz <= 1300) {
-        const t = smoothstep(220, 1300, luz);
+      if (luz <= 450) {
+        const t = smoothstep(80, 450, luz);
+        top = lerpColor(nightTop, lowTop, t);
+        mid = lerpColor(nightMid, lowMid, t);
+        bot = lerpColor(nightBot, lowBot, t);
+      } else if (luz <= 1300) {
+        const t = smoothstep(450, 1300, luz);
         top = lerpColor(lowTop, medTop, t);
         mid = lerpColor(lowMid, medMid, t);
         bot = lerpColor(lowBot, medBot, t);
@@ -778,7 +805,7 @@
         top: lerpColor(top, stormTop, rain),
         mid: lerpColor(mid, stormMid, rain),
         bot: lerpColor(bot, stormBot, rain),
-        sunAlpha: clamp(smoothstep(120, 1750, luz) * 0.85 + 0.15, 0.15, 1) * (1 - rain * 0.95),
+        sunAlpha: clamp(smoothstep(280, 1750, luz), 0, 1) * (1 - rain * 0.95),
         warmGlow: heat * (1 - rain),
       };
     }
@@ -1381,24 +1408,35 @@
     _drawWallLedFixture(ctx) {
       const cx = 204;
       const cy = 154;
+      const bulbScale = this.target.projectorMode ? 1.38 : 1.0;
       const bulbX = cx + 1.2;
       const bulbY = cy + 0.8;
-      const bulbR = 7.4;
+      const bulbR = 7.4 * bulbScale;
 
-      const isRain = this.target.lluvia === true || this.target.nodo === "PROTECCION_LLUVIA";
-      const isSolarComfort = !isRain && this.target.nodo === "CONFORT_SOLAR";
+      // Fuente única de verdad: priorizar ledColor exacto del ESP32 ("AZUL" | "AMBAR" | "ROJO" | "VERDE")
+      let resolvedColor = this.target.ledColor;
+      if (!resolvedColor) {
+        if (this.target.lluvia === true || this.target.nodo === "PROTECCION_LLUVIA") resolvedColor = "AZUL";
+        else if (this.target.nodo === "CONFORT_SOLAR") resolvedColor = "AMBAR";
+        else resolvedColor = "VERDE";
+      }
 
       let coreColor = "#22c55e";
       let deepColor = "#15803d";
       let glowRgb = [34, 197, 94];
       let hotRgb = [220, 252, 231];
 
-      if (isRain) {
+      if (resolvedColor === "AZUL") {
         coreColor = "#3b82f6";
         deepColor = "#1d4ed8";
         glowRgb = [59, 130, 246];
         hotRgb = [219, 234, 254];
-      } else if (isSolarComfort) {
+      } else if (resolvedColor === "AMBAR") {
+        coreColor = "#f59e0b";
+        deepColor = "#d97706";
+        glowRgb = [245, 158, 11];
+        hotRgb = [254, 243, 199];
+      } else if (resolvedColor === "ROJO") {
         coreColor = "#ef4444";
         deepColor = "#b91c1c";
         glowRgb = [239, 68, 68];
@@ -1410,7 +1448,7 @@
       ctx.strokeStyle = "#475569";
       ctx.lineWidth = 3;
       ctx.beginPath();
-      ctx.moveTo(cx + 8, cy - 2);
+      ctx.moveTo(cx + 8 * bulbScale, cy - 2);
       ctx.lineTo(234, cy - 2);
       ctx.lineTo(234, 144);
       ctx.stroke();
@@ -1420,11 +1458,11 @@
       ctx.rect(0, 106, WALL_RIGHT_X, 245);
       ctx.clip();
 
-      const outerHaloR = 44 * pulse;
+      const outerHaloR = (this.target.projectorMode ? 58 : 44) * pulse;
       const wallHalo = ctx.createRadialGradient(cx, cy, 4, cx, cy, outerHaloR);
-      wallHalo.addColorStop(0, rgb(glowRgb, 0.38));
-      wallHalo.addColorStop(0.36, rgb(glowRgb, 0.2));
-      wallHalo.addColorStop(0.72, rgb(glowRgb, 0.06));
+      wallHalo.addColorStop(0, rgb(glowRgb, this.target.projectorMode ? 0.52 : 0.38));
+      wallHalo.addColorStop(0.36, rgb(glowRgb, 0.24));
+      wallHalo.addColorStop(0.72, rgb(glowRgb, 0.08));
       wallHalo.addColorStop(1, rgb(glowRgb, 0));
       ctx.fillStyle = wallHalo;
       ctx.beginPath();
@@ -1434,12 +1472,12 @@
 
       ctx.fillStyle = "rgba(38, 22, 14, 0.26)";
       ctx.beginPath();
-      ctx.ellipse(cx + 2.5, cy + 2.8, 10.6, 11.2, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx + 2.5, cy + 2.8, 10.6 * bulbScale, 11.2 * bulbScale, 0, 0, Math.PI * 2);
       ctx.fill();
 
       ctx.fillStyle = "#475569";
       ctx.beginPath();
-      ctx.ellipse(cx - 1.2, cy - 0.5, 10.2, 11, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx - 1.2, cy - 0.5, 10.2 * bulbScale, 11 * bulbScale, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = "#1e293b";
       ctx.lineWidth = 1;
@@ -1447,7 +1485,7 @@
 
       ctx.fillStyle = "#64748b";
       ctx.beginPath();
-      ctx.arc(bulbX - 0.8, bulbY - 0.4, 8.6, 0, Math.PI * 2);
+      ctx.arc(bulbX - 0.8, bulbY - 0.4, 8.6 * bulbScale, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = "#1e293b";
       ctx.lineWidth = 0.9;
@@ -2286,10 +2324,23 @@
     }
 
     _drawAtmosphericGrade(ctx, bounds) {
-      const lowLight = smoothstep(500, 0, this.state.luz) * (1 - this.state.rainIntensity);
+      const lowLight = smoothstep(520, 40, this.state.luz) * (1 - this.state.rainIntensity * 0.5);
       if (lowLight > 0.01) {
-        ctx.fillStyle = `rgba(20, 30, 52, ${(lowLight * 0.18).toFixed(3)})`;
+        ctx.fillStyle = `rgba(14, 22, 42, ${(lowLight * 0.42).toFixed(3)})`;
         ctx.fillRect(bounds.x, bounds.y, bounds.w, bounds.h);
+      }
+
+      // Bruma sutil cuando la humedad supera el umbral sin lluvia activa
+      const highHumMist = (!this.target.lluvia && this.target.humedad >= this.target.umbralHum)
+        ? clamp((this.target.humedad - this.target.umbralHum + 10) / 35, 0.22, 0.65)
+        : 0;
+      if (highHumMist > 0.01) {
+        const mistGrad = ctx.createLinearGradient(0, HORIZON_Y - 95, 0, SCENE_H);
+        mistGrad.addColorStop(0, "rgba(186, 214, 236, 0)");
+        mistGrad.addColorStop(0.55, `rgba(186, 214, 236, ${(highHumMist * 0.22).toFixed(3)})`);
+        mistGrad.addColorStop(1, `rgba(170, 202, 228, ${(highHumMist * 0.30).toFixed(3)})`);
+        ctx.fillStyle = mistGrad;
+        ctx.fillRect(bounds.x, HORIZON_Y - 95, bounds.w, bounds.h - (HORIZON_Y - 95));
       }
 
       if (this.state.sunHeatIntensity > 0.02) {

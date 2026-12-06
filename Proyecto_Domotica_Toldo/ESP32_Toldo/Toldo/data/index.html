@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Control de Toldo Inteligente</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231f4e79'/%3E%3Cpath d='M5 12h22l-2 7H7z' fill='%23ffffff'/%3E%3Cpath d='M8 23h16' stroke='%2393c5fd' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css?v=5">
+  <link rel="stylesheet" href="/styles.css?v=8">
 </head>
 <body>
   <!-- Barra superior sobria -->
@@ -24,10 +24,15 @@
           <span class="conn-dot" aria-hidden="true"></span>
           <span id="conn-text">ESP32 conectado</span>
         </span>
+        <button type="button" class="topbar-link" id="btn-projector" title="Aumentar contraste y tamaño para proyector (tecla P)">Proyector</button>
         <button type="button" class="topbar-link" id="btn-theme"><span id="theme-label">Modo oscuro</span></button>
       </div>
     </div>
   </header>
+
+  <div class="reconnect-banner hidden no-print" id="reconnect-banner" role="alert">
+    <strong>Conexión perdida con el ESP32.</strong> Reintentando enlace... Si no hay Wi-Fi, conéctate al AP de respaldo <code>Toldo_ESP32_Demo</code> &rarr; <code>http://192.168.4.1</code>
+  </div>
 
   <main class="container">
     <!-- ==================== PESTAÑA 1: INICIO ==================== -->
@@ -44,7 +49,7 @@
             <div class="status-main">
               <span class="status-dot" id="status-dot" aria-hidden="true"></span>
               <div class="status-copy">
-                <div class="status-title" id="status-headline">Toldo abierto / recogido al aire libre</div>
+                <div class="status-title" id="status-headline">Conectando con el toldo...</div>
                 <div class="status-sub" id="status-reason">Esperando lecturas del ESP32...</div>
               </div>
             </div>
@@ -61,6 +66,7 @@
             <button type="button" class="btn btn-default" id="btn-extender">Extender toldo</button>
             <button type="button" class="btn btn-default" id="btn-retraer">Recoger toldo</button>
             <button type="button" class="btn btn-auto" id="btn-auto">Modo automático</button>
+            <button type="button" class="btn btn-estop" id="btn-paro" title="Paro de emergencia inmediato del motor">Paro</button>
           </div>
         </section>
 
@@ -73,18 +79,18 @@
             </div>
 
             <div class="meters-list">
-              <div class="meter-block">
+              <div class="meter-block meter-temp" id="meter-temp">
                 <div class="meter-row">
                   <span>Temperatura</span>
                   <strong id="val-temp">-- °C</strong>
                 </div>
                 <div class="meter-track">
                   <div class="meter-fill fill-temp" id="bar-temp"></div>
-                  <div class="meter-limit" id="mark-temp" title="Referencia 30 °C"></div>
+                  <div class="meter-limit" id="mark-temp" title="Límite de confort térmico"></div>
                 </div>
               </div>
 
-              <div class="meter-block">
+              <div class="meter-block meter-luz" id="meter-luz">
                 <div class="meter-row">
                   <span>Luz solar</span>
                   <strong id="val-luz">-- / 4095</strong>
@@ -95,7 +101,7 @@
                 </div>
               </div>
 
-              <div class="meter-block">
+              <div class="meter-block meter-hum" id="meter-hum">
                 <div class="meter-row">
                   <span>Humedad</span>
                   <strong id="val-hum">--%</strong>
@@ -107,8 +113,22 @@
               </div>
             </div>
 
+            <div class="storm-prealert hidden" id="storm-prealert">
+              Pre-alerta predictiva: subida brusca de humedad y caída de luz (posible lluvia inminente).
+            </div>
+
+            <div class="priority-strip" id="priority-strip" aria-label="Árbol de prioridad activo">
+              <span class="prio-pill" data-rule="LLUVIA">1. Lluvia</span>
+              <span class="prio-pill" data-rule="HUMEDAD">2. Humedad</span>
+              <span class="prio-pill" data-rule="CALOR_SOLAR">3. Calor</span>
+              <span class="prio-pill" data-rule="LUZ">4. Sol</span>
+              <span class="prio-pill" data-rule="OSCURIDAD">5. Noche</span>
+              <span class="prio-pill prio-override hidden" id="prio-manual" data-rule="MANUAL">Manual</span>
+              <span class="prio-pill prio-estop hidden" id="prio-paro" data-rule="PARO_EMERGENCIA">Paro</span>
+            </div>
+
             <div class="hardware-line">
-              <span>Foco indicador: <span class="led-dot" id="led-dot"></span> <strong id="val-led">--</strong></span>
+              <span>Foco físico: <span class="led-dot" id="led-dot"></span> <strong id="val-led">--</strong></span>
               <span>Motor: <strong id="val-motor-estado">Detenido</strong></span>
             </div>
           </section>
@@ -119,79 +139,97 @@
               <button type="button" class="subtab-btn" id="subtab-btn-equipo" data-subtab="equipo" role="tab" aria-selected="false">Estado del equipo</button>
             </div>
 
-            <!-- Sub-pestaña A: Reglas automáticas en el ESP32 -->
+            <!-- Sub-pestaña A: Reglas automáticas persistidas en NVS -->
             <div class="subtab-pane active" id="pane-reglas" data-pane="reglas">
               <div class="manual-notice hidden" id="manual-rules-notice">
                 Modo manual activo: pulsa <strong>Modo automático</strong> para aplicar estas reglas.
               </div>
 
-              <div class="settings-list">
-                <div class="setting-row">
-                  <div class="setting-info">
-                    <label for="in-duracion">Duración del motor (ms)</label>
-                    <div class="range-guide">Tiempo de recorrido del puente H L298N (500 a 30000 ms).</div>
+              <div class="profile-switch-compact" role="group" aria-label="Perfil automático">
+                <button type="button" class="prof-chip active" data-perfil="SECADO">Secado solar</button>
+                <button type="button" class="prof-chip" data-perfil="CONFORT">Confort térmico</button>
+              </div>
+
+              <div class="settings-list settings-compact">
+                <div class="settings-grid-2">
+                  <div class="setting-mini">
+                    <label for="in-duracion">Motor (ms)</label>
+                    <input type="number" id="in-duracion" min="500" max="15000" step="100" value="2000">
                   </div>
-                  <input type="number" id="in-duracion" min="500" max="30000" step="100" value="2000">
+                  <div class="setting-mini">
+                    <label for="in-temp">Calor (°C)</label>
+                    <input type="number" id="in-temp" min="15" max="50" step="0.5" value="30">
+                  </div>
                 </div>
 
                 <div class="setting-row">
                   <div class="setting-info">
-                    <label for="in-luz">Límite de luz solar (0 a 4095)</label>
-                    <div class="range-guide">0–500 nublado · 600–1999 suave · 2000–4095 intenso.</div>
-                  </div>
-                  <input type="number" id="in-luz" min="0" max="4095" step="50" value="2000">
-                </div>
-
-                <div class="setting-row">
-                  <div class="setting-info">
-                    <label for="in-hum">Límite de humedad (%)</label>
-                    <div class="range-guide">30–55% seco · 60–75% húmedo · 76%+: humedad alta.</div>
-                  </div>
-                  <input type="number" id="in-hum" min="10" max="100" step="1" value="60">
-                </div>
-
-                <div class="setting-row setting-rain">
-                  <div class="setting-info">
-                    <label for="in-lluvia">Sensibilidad a la lluvia (0 a 4095)</label>
-                    <div class="range-guide">3500–3800: 1 gota · 2500–3400: llovizna · &lt;1500: fuerte.</div>
+                    <label for="in-luz">Límite de luz (250–3900)</label>
                     <div class="rain-presets">
-                      <button type="button" class="preset-link" data-lluvia="3600">1 gota (3600)</button>
-                      <button type="button" class="preset-link" data-lluvia="2800">Llovizna (2800)</button>
-                      <button type="button" class="preset-link" data-lluvia="1500">Fuerte (1500)</button>
+                      <button type="button" class="preset-link" id="btn-calibrar-luz">Calibrar luz del salón</button>
                     </div>
                   </div>
-                  <input type="number" id="in-lluvia" min="200" max="4000" step="50" value="2500">
+                  <input type="number" id="in-luz" min="250" max="3900" step="50" value="2000">
+                </div>
+
+                <div class="settings-grid-2">
+                  <div class="setting-mini">
+                    <label for="in-hum">Humedad (%)</label>
+                    <input type="number" id="in-hum" min="15" max="95" step="1" value="60">
+                  </div>
+                  <div class="setting-mini">
+                    <label for="in-lluvia">Lluvia (&lt; ADC)</label>
+                    <input type="number" id="in-lluvia" min="200" max="3850" step="50" value="2500">
+                  </div>
+                </div>
+
+                <div class="rain-presets rain-presets-bar">
+                  <button type="button" class="preset-link" data-lluvia="3600">1 gota (3600)</button>
+                  <button type="button" class="preset-link" data-lluvia="2800">Llovizna (2800)</button>
+                  <button type="button" class="preset-link" data-lluvia="1500">Fuerte (1500)</button>
                 </div>
               </div>
 
-              <button type="button" class="btn btn-primary save-btn" id="btn-guardar-config">Guardar ajustes</button>
+              <button type="button" class="btn btn-primary save-btn" id="btn-guardar-config">Guardar en memoria (NVS)</button>
             </div>
 
-            <!-- Sub-pestaña B: Diagnóstico en vivo del hardware ESP32 -->
+            <!-- Sub-pestaña B: Diagnóstico embebido y seguridad PIN -->
             <div class="subtab-pane" id="pane-equipo" data-pane="equipo">
-              <p class="card-sub">Lecturas directas y estado interno reportado por el microcontrolador ESP32.</p>
-              <div class="sim-sliders sim-sliders-vertical">
-                <div class="slider-col">
-                  <div class="slider-label-row">
-                    <span>Sensor de lluvia (YL-83 ADC)</span>
-                    <strong id="hw-lluvia-raw">-- / 4095</strong>
-                  </div>
-                  <div class="range-guide">Valores bajos indican agua sobre la placa conductiva.</div>
+              <div class="hw-telemetry-grid">
+                <div class="hw-cell">
+                  <span class="hw-k">Lluvia YL-83</span>
+                  <strong id="hw-lluvia-raw">-- / 4095</strong>
                 </div>
-                <div class="slider-col">
-                  <div class="slider-label-row">
-                    <span>Estado físico del toldo</span>
-                    <strong id="hw-estado-raw">--</strong>
-                  </div>
-                  <div class="range-guide" id="hw-motivo-raw">Motivo: --</div>
+                <div class="hw-cell">
+                  <span class="hw-k">Estado físico</span>
+                  <strong id="hw-estado-raw">--</strong>
                 </div>
-                <div class="slider-col">
-                  <div class="slider-label-row">
-                    <span>Reloj y respaldo histórico</span>
-                    <strong id="hw-fecha-hora">--</strong>
-                  </div>
-                  <div class="range-guide" id="hw-tcp-dest">Telemetría enviada cada 2.5 s por TCP puerto 5000 hacia MySQL.</div>
+                <div class="hw-cell">
+                  <span class="hw-k">Señal Wi-Fi</span>
+                  <strong id="hw-rssi">-- dBm</strong>
                 </div>
+                <div class="hw-cell">
+                  <span class="hw-k">RAM / Uptime</span>
+                  <strong id="hw-mem-up">-- KB · --s</strong>
+                </div>
+                <div class="hw-cell">
+                  <span class="hw-k">Ciclos motor</span>
+                  <strong id="hw-ciclos">0</strong>
+                </div>
+                <div class="hw-cell">
+                  <span class="hw-k">Salud Edge</span>
+                  <strong id="hw-salud">--</strong>
+                </div>
+              </div>
+              <div class="hw-reset-alert hidden" id="hw-reset-alert" role="status"></div>
+              <div class="hw-foot-note">
+                <div id="hw-motivo-raw">Motivo interno: -- · mDNS: http://toldo.local</div>
+                <div id="hw-fecha-hora">Reloj: --</div>
+                <div id="hw-tcp-dest">Telemetría cada 3.0 s por TCP 5000 hacia MySQL.</div>
+              </div>
+              <div class="pin-security-bar">
+                <span id="pin-status-label">Seguridad escritura: Libre</span>
+                <button type="button" class="preset-link" id="btn-toggle-pin">Proteger con PIN</button>
               </div>
             </div>
           </section>
@@ -425,9 +463,22 @@
     </section>
   </main>
 
+  <div class="modal-backdrop hidden no-print" id="pin-modal" role="dialog" aria-modal="true" aria-labelledby="pin-modal-title">
+    <div class="modal-card">
+      <h3 class="modal-title" id="pin-modal-title">Autorización con PIN</h3>
+      <p class="modal-sub" id="pin-modal-sub">Ingresa el PIN de seguridad del ESP32 para aplicar cambios.</p>
+      <input type="password" class="modal-input" id="pin-modal-input" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="PIN">
+      <div class="modal-err hidden" id="pin-modal-err"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-default btn-sm" id="btn-pin-cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-pin-confirm">Confirmar</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-container no-print" id="toast-container"></div>
 
-  <script src="/escena_toldo.js?v=5"></script>
-  <script src="/app.js?v=5"></script>
+  <script src="/escena_toldo.js?v=8"></script>
+  <script src="/app.js?v=8"></script>
 </body>
 </html>
