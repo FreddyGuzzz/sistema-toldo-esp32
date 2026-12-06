@@ -1,7 +1,14 @@
 .pio/
 __pycache__/
 *.csv
+*.tmp
 venv/
 .venv/
 .env
 .env.local
+**/.env.local
+**/secrets.h
+secrets.h
+cola_pendiente_tcp.jsonl
+cola_pendiente_tcp.bad.jsonl
+
